@@ -26,6 +26,21 @@
   // Exposes the deployed version id, so restarts in the probe report can be tied to deploys.
   "version_metadata": { "binding": "CF_VERSION_METADATA" },
 
+  // Worker Previews (`npx wrangler preview`, run by Workers Builds for pull request branches). Previews do not
+  // inherit the settings above, so each one needs its own. A Preview gets its own empty Tracker storage, no
+  // secrets and no cron, and is kept on standby so it can never send alerts or take the Telegram webhook from
+  // production. Its URL is public: without the bot token it only answers /health.
+  "previews": {
+    "durable_objects": { "bindings": [{ "name": "TRACKER", "class_name": "Tracker" }] },
+    "vars": {
+      "PUBLIC_BASE_URL": "",
+      "RUNTIME_ROLE": "standby",
+      "LOG_LEVEL": "info"
+    },
+    "version_metadata": { "binding": "CF_VERSION_METADATA" },
+    "observability": { "enabled": true }
+  },
+
   // Type check and tests run before every deploy; a failure stops the deploy.
   "build": { "command": "npm run check", "watch_dir": ["core", "runtimes"] }
 }
