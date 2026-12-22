@@ -1,6 +1,8 @@
 // The Forecast models control panel, a Telegram mini app served at /forecast-app (issue #4). It shows the forecast
 // settings (Forecast, Hide choppy alerts, realtime forecasts, the fixed windows) and every model: how far its history
 // download, replay and test have got, how many runs it has learned from, its confidence, and an on/off switch.
+// Tapping a model opens its detail view: the real data behind the card (history, replay, what it learned, its test,
+// live forecasts and their outcomes, the newest runs).
 // Same security as the coin picker: the server checks the Telegram signature and the admin list on every call.
 // All data is put on the page with textContent, never as HTML.
 import { TIMEFRAMES, TIMEFRAME_MS } from '../config/settings.ts';
@@ -61,6 +63,24 @@ export const FORECAST_APP_HTML = `<!doctype html>
   #toast { position: fixed; left: 12px; right: 12px; bottom: calc(16px + env(safe-area-inset-bottom)); padding: 10px 14px; border-radius: 10px; background: #222; color: #fff; font-size: 14px; opacity: 0; transform: translateY(8px); transition: opacity .2s, transform .2s; pointer-events: none; }
   #toast.show { opacity: .95; transform: none; }
   #toast.bad { background: var(--danger); }
+  .card.tap { cursor: pointer; }
+  .card.tap:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .more { color: var(--accent); font-size: 12px; margin-top: 6px; }
+  #detail { position: fixed; inset: 0; background: var(--bg); overflow-y: auto; padding: 0 12px 48px; display: none; }
+  #detail.open { display: block; }
+  body.detail-open { overflow: hidden; }
+  .back { margin: 10px 0 0; min-height: 34px; padding: 0 12px; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--accent); font-weight: 600; font-size: 14px; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 13px; }
+  .kv dt { color: var(--hint); }
+  .kv dd { margin: 0; text-align: right; font-weight: 600; }
+  .sides { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .side h3 { margin: 0 0 6px; font-size: 13px; }
+  .list { font-size: 12px; }
+  .list .item { display: flex; justify-content: space-between; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+  .list .item:first-child { border-top: 0; }
+  .list .right { text-align: right; white-space: nowrap; }
+  .up { color: var(--up); }
+  .down { color: var(--danger); }
 </style>
 </head>
 <body>
@@ -80,6 +100,7 @@ export const FORECAST_APP_HTML = `<!doctype html>
   <h2>Models</h2>
   <div id="models" aria-live="polite"></div>
 </main>
+<section id="detail" aria-live="polite" aria-label="Model detail"></section>
 <div id="toast" role="status"></div>
 <script src="/forecast-app.js"></script>
 </body>
@@ -94,7 +115,7 @@ export const FORECAST_APP_JS = String.raw`(function () {
   var DEFAULTS = ${JSON.stringify(DEFAULTS)};
   var tg = window.Telegram && window.Telegram.WebApp;
   var initData = tg ? tg.initData : '';
-  var state = { data: null, busy: false };
+  var state = { data: null, busy: false, detail: null };
   var toastEl = document.getElementById('toast');
   var toastTimer = null;
 
@@ -111,8 +132,8 @@ export const FORECAST_APP_JS = String.raw`(function () {
     toastTimer = setTimeout(function () { toastEl.className = ''; }, 2600);
     if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred(bad ? 'error' : 'success');
   }
-  function api(method, body) {
-    return fetch('/api/forecast', {
+  function api(method, body, query) {
+    return fetch('/api/forecast' + (query || ''), {
       method: method,
       headers: { 'content-type': 'application/json', 'x-telegram-init-data': initData },
       body: body ? JSON.stringify(body) : undefined
@@ -232,7 +253,17 @@ export const FORECAST_APP_JS = String.raw`(function () {
       return;
     }
     models.forEach(function (m) {
-      var card = el('div', 'card');
+      var card = el('div', 'card tap');
+      card.tabIndex = 0;
+      card.setAttribute('role', 'button');
+      card.setAttribute('aria-label', m.symbol + ' ' + m.timeframe + ': open details');
+      card.addEventListener('click', function (ev) {
+        if (ev.target.closest && ev.target.closest('.switch')) return;
+        openDetail(m.symbol, m.timeframe);
+      });
+      card.addEventListener('keydown', function (ev) {
+        if ((ev.key === 'Enter' || ev.key === ' ') && ev.target === card) { ev.preventDefault(); openDetail(m.symbol, m.timeframe); }
+      });
       var row = el('div', 'row');
       var text = el('div', 'grow');
       var head = el('div', 'row');
@@ -265,8 +296,201 @@ export const FORECAST_APP_JS = String.raw`(function () {
       facts.appendChild(fact('live: in range', m.recent.n ? m.recent.inside + '/' + m.recent.n : '–'));
       facts.appendChild(fact('last forecast', ago(m.lastForecastAt)));
       card.appendChild(facts);
+      card.appendChild(el('div', 'more', 'Tap for details ›'));
       box.appendChild(card);
     });
+  }
+
+  // ---------------------------------------------------------------- detail view of one model
+
+  var detailEl = document.getElementById('detail');
+  function when(ms) {
+    if (!ms) return '–';
+    return new Date(ms).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  }
+  function day(ms) {
+    if (!ms) return '–';
+    return new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  }
+  function move(v) { return v === null || v === undefined || !isFinite(v) ? '–' : (v > 0 ? '+' : '') + v.toFixed(2) + '%'; }
+  function range(r) { return r ? move(r.p25) + ' to ' + move(r.p75) + ' (likely ' + move(r.p50) + ')' : '–'; }
+  function bars(n, tf) { return n === null || n === undefined || !isFinite(n) ? '–' : span(Math.round(n) * DEFAULTS[tf].intervalMs); }
+  function side(d) { var s = el('span', d === 'up' ? 'up' : 'down', d === 'up' ? 'bullish' : 'bearish'); return s; }
+  function kv(pairs) {
+    var dl = el('dl', 'kv');
+    pairs.forEach(function (p) { dl.appendChild(el('dt', '', p[0])); dl.appendChild(el('dd', '', p[1])); });
+    return dl;
+  }
+  function section(title, body) {
+    var box = document.createDocumentFragment();
+    box.appendChild(el('h2', '', title));
+    var card = el('div', 'card');
+    (Array.isArray(body) ? body : [body]).forEach(function (b) { card.appendChild(b); });
+    box.appendChild(card);
+    return box;
+  }
+  function closeDetail() {
+    state.detail = null;
+    detailEl.className = '';
+    detailEl.textContent = '';
+    document.body.classList.remove('detail-open');
+    if (tg && tg.BackButton) { tg.BackButton.offClick(closeDetail); tg.BackButton.hide(); }
+    load();
+  }
+  function openDetail(symbol, tf) {
+    state.detail = { symbol: symbol, timeframe: tf };
+    detailEl.className = 'open';
+    document.body.classList.add('detail-open');
+    detailEl.textContent = '';
+    detailEl.appendChild(el('p', 'hint', 'Loading ' + symbol + ' ' + tf + '…'));
+    if (tg && tg.BackButton) { tg.BackButton.onClick(closeDetail); tg.BackButton.show(); }
+    loadDetail();
+  }
+  function loadDetail() {
+    var want = state.detail;
+    if (!want) return;
+    api('GET', null, '?symbol=' + encodeURIComponent(want.symbol) + '&timeframe=' + encodeURIComponent(want.timeframe)).then(function (d) {
+      if (state.detail === want) renderDetail(d, want.timeframe);
+    }).catch(function (e) {
+      if (state.detail !== want) return;
+      detailEl.textContent = '';
+      detailEl.appendChild(backButton());
+      detailEl.appendChild(el('p', 'hint', e.message));
+    });
+  }
+  function backButton() {
+    var b = el('button', 'back', '‹ All models');
+    b.type = 'button';
+    b.addEventListener('click', closeDetail);
+    return b;
+  }
+
+  function renderDetail(d, tf) {
+    var m = d.model;
+    var y = detailEl.scrollTop;
+    detailEl.textContent = '';
+    detailEl.appendChild(backButton());
+    var head = el('header');
+    var h = el('div', 'row');
+    h.appendChild(el('h1', '', m.symbol + ' ' + m.timeframe));
+    h.appendChild(el('span', 'badge' + (m.stage === 'ready' ? ' ready' : m.stage === 'waiting' ? '' : ' busy'), m.watched ? m.stage : 'not watched'));
+    head.appendChild(h);
+    head.appendChild(el('p', 'hint', (m.on ? 'On' : 'Off') + ' · fixed window ' + m.windowBars + ' candles (' + bars(m.windowBars, tf) + ') · confidence: bullish ' + (m.confidence.up || '–') + ', bearish ' + (m.confidence.down || '–')));
+    detailEl.appendChild(head);
+
+    var hi = d.history;
+    detailEl.appendChild(section('History', [
+      bar('Loaded', m.history),
+      kv([
+        ['Candles stored', hi.candles.toLocaleString('en-US')],
+        ['Oldest candle', day(hi.firstStart)],
+        ['Newest candle', when(hi.lastStart)],
+        ['Depth wanted', hi.depthDays + ' days' + (hi.wantedFrom ? ' (from ' + day(hi.wantedFrom) + ')' : '')],
+        ['Download', hi.done ? 'finished' : 'in progress'],
+        ['BTC market data', hi.btcReady ? 'ready' : 'still loading']
+      ])
+    ]));
+
+    var r = d.replay;
+    detailEl.appendChild(section('Replay', [
+      bar('Replayed', m.replay),
+      kv([
+        ['Replayed up to', when(r.replayedTo)],
+        ['Runs learned', (r.done.up + r.done.down) + ' (' + r.done.up + ' bullish, ' + r.done.down + ' bearish)'],
+        ['Still running', String(r.open)],
+        ['Stopped', String(r.stopped)],
+        ['From history / live', r.replayed + ' / ' + r.live],
+        ['Choppy', String(r.choppy)],
+        ['Margin', r.marginPct === null ? '–' : r.marginPct + '%']
+      ])
+    ]));
+
+    var sides = el('div', 'sides');
+    ['up', 'down'].forEach(function (k) {
+      var s = d.learned[k];
+      var box = el('div', 'side');
+      var t = el('h3');
+      t.appendChild(side(k));
+      box.appendChild(t);
+      box.appendChild(s ? kv([
+        ['Runs', String(s.runs)],
+        ['Max run', move(s.maxRun.p50)],
+        ['Middle half', move(s.maxRun.p25) + ' to ' + move(s.maxRun.p75)],
+        ['Window close', move(s.windowClose)],
+        ['Lasts', bars(s.runBars, tf)],
+        ['Reached +1%', pct(s.reach1)],
+        ['Hit length cap', pct(s.capped)]
+      ]) : el('div', 'sub', 'No finished runs yet'));
+      sides.appendChild(box);
+    });
+    detailEl.appendChild(section('What its runs did', [el('div', 'hint', 'Medians of the finished runs it learns from (up to the newest 500 per side), in the cross direction.'), sides]));
+
+    var tests = el('div', 'sides');
+    ['up', 'down'].forEach(function (k) {
+      var x = d.test[k];
+      var box = el('div', 'side');
+      var t = el('h3');
+      t.appendChild(side(k));
+      box.appendChild(t);
+      box.appendChild(bar('Test', x.progress));
+      var res = x.result;
+      box.appendChild(kv(res ? [
+        ['Confidence', res.confidence],
+        ['Tested runs', String(res.tested)],
+        ['Actual in range', pct(res.coverage)],
+        ['vs plain average', (res.improvement >= 0 ? '+' : '') + Math.round(res.improvement * 100) + '%'],
+        ['+1% call error', res.brier1.toFixed(3) + ' (plain ' + res.baselineBrier1.toFixed(3) + ')']
+      ] : [['Result', x.tests ? 'testing ' + x.tests + ' runs' : 'not tested yet']]));
+      tests.appendChild(box);
+    });
+    detailEl.appendChild(section('Test', [el('div', 'hint', 'Walk-forward: each of its newest runs is forecast only from runs finished before it, then checked against what happened. In range about 50% is honest. Last started ' + when(d.test.startedAt) + '.'), tests]));
+
+    var fl = el('div', 'list');
+    if (!d.forecasts.length) fl.appendChild(el('div', 'sub', 'No forecasts yet. They start with the first CONFIRMED alert after the model is ready.'));
+    d.forecasts.forEach(function (f) {
+      var it = el('div', 'item');
+      var left = el('div');
+      var l1 = el('div');
+      l1.appendChild(side(f.direction));
+      l1.appendChild(document.createTextNode(' · ' + when(f.candleStart) + ' · ' + f.kind + ' · ' + f.confidence + (f.choppy ? ' · choppy' : '') + (f.hidden ? ' · hidden' : '')));
+      left.appendChild(l1);
+      left.appendChild(el('div', 'sub', 'forecast max run ' + range(f.maxRun)));
+      var right = el('div', 'right');
+      if (f.scoredAt) {
+        right.appendChild(el('div', '', move(f.actualMaxRun) + ' ' + (f.inside ? '✓ in range' : '✗ outside')));
+        right.appendChild(el('div', 'sub', 'window close ' + move(f.actualWindowClose)));
+      } else {
+        right.appendChild(el('div', 'sub', 'run still going'));
+      }
+      it.appendChild(left);
+      it.appendChild(right);
+      fl.appendChild(it);
+    });
+    detailEl.appendChild(section('Live forecasts', fl));
+
+    var rl = el('div', 'list');
+    if (!d.recentRuns.length) rl.appendChild(el('div', 'sub', 'No runs yet.'));
+    d.recentRuns.forEach(function (e) {
+      var it = el('div', 'item');
+      var left = el('div');
+      var l1 = el('div');
+      l1.appendChild(side(e.direction));
+      l1.appendChild(document.createTextNode(' · ' + when(e.candleStart)));
+      left.appendChild(l1);
+      left.appendChild(el('div', 'sub', (e.source === 'live' ? 'live alert' : 'from history') + (e.choppy ? ' · choppy' : '') + (e.hidden ? ' · hidden' : '')));
+      var right = el('div', 'right');
+      if (e.status === 'done') {
+        right.appendChild(el('div', '', 'max ' + move(e.maxRun)));
+        right.appendChild(el('div', 'sub', 'lasted ' + bars(e.runBars, tf) + (e.runCapped ? '+' : '') + ' · window ' + move(e.windowClose)));
+      } else {
+        right.appendChild(el('div', 'sub', e.status === 'open' ? 'still running' : 'stopped'));
+      }
+      it.appendChild(left);
+      it.appendChild(right);
+      rl.appendChild(it);
+    });
+    detailEl.appendChild(section('Newest runs', rl));
+    detailEl.scrollTop = y;
   }
 
   function render() {
@@ -295,6 +519,10 @@ export const FORECAST_APP_JS = String.raw`(function () {
     });
   }
   load();
-  setInterval(function () { if (!state.busy && document.visibilityState === 'visible') load(); }, 30000);
+  setInterval(function () {
+    if (state.busy || document.visibilityState !== 'visible') return;
+    if (state.detail) loadDetail();
+    else load();
+  }, 30000);
 })();
 `;

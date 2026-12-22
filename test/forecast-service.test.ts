@@ -116,6 +116,21 @@ describe('forecast job', () => {
     service.recordClose('SYNUSD', '15m', coin.slice(c.index - 149, c.index + 1), [{ candleStart: c.candleStart, direction: c.direction, close: c.close, hidden: false }], 0.05, null, closeAt);
     const notes = service.makeForecasts(s, closeAt);
     assert.equal(notes.length, 1);
+    // The panel's detail view shows the data behind the card.
+    const d = service.detail('SYNUSD', '15m', watched, s, closeAt)!;
+    assert.ok(d.history.done && d.history.btcReady);
+    assert.equal(d.history.firstStart, coin[0]!.start);
+    assert.equal(d.replay.done.up + d.replay.done.down, status.events.up + status.events.down);
+    assert.ok(d.learned.up!.runs > 0 && d.learned.down!.runs > 0);
+    assert.ok(d.learned.up!.maxRun.p25 <= d.learned.up!.maxRun.p50 && d.learned.up!.maxRun.p50 <= d.learned.up!.maxRun.p75);
+    assert.ok(d.test.up.result !== null || d.test.down.result !== null);
+    assert.equal(d.forecasts.length, 1);
+    assert.equal(d.forecasts[0]!.candleStart, c.candleStart);
+    assert.equal(d.forecasts[0]!.scoredAt, null, 'the run is still going');
+    assert.ok(d.forecasts[0]!.maxRun !== null);
+    assert.equal(d.recentRuns[0]!.candleStart, c.candleStart, 'newest run first');
+    assert.equal(d.recentRuns[0]!.status, 'open');
+    assert.equal(service.detail('NOPEUSD', '15m', watched, s, closeAt), null);
     assert.match(notes[0]!.html, /Forecast/);
     assert.match(notes[0]!.html, /Confidence/);
     assert.equal(service.makeForecasts(s, closeAt).length, 0, 'one forecast per cross');
@@ -128,6 +143,8 @@ describe('forecast job', () => {
     const later = coin[4199]!.start + MIN15;
     db.putCandles('SYNUSD', '15m', coin.slice(c.index, 4200), later);
     await service.step(delta.client, watched, s, later, 0, 0);
+    const scored = service.detail('SYNUSD', '15m', watched, s, later)!.forecasts[0]!;
+    assert.ok(scored.scoredAt !== null && scored.actualMaxRun !== null && scored.inside !== null, 'the outcome shows once the run finished');
     const file = service.dailyCsv(closeAt, later + 1, 'Asia/Kolkata');
     assert.equal(file.rows, 1);
     assert.match(file.summary, /1 checked/);

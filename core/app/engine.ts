@@ -26,7 +26,7 @@ import { deliver } from './outbox.ts';
 import { applyUniverse, editCoin, qualifies } from './watchlist.ts';
 import { ForecastDb } from '../forecast/db.ts';
 import type { ChopInfo } from '../forecast/render.ts';
-import { chopInfo, ForecastService, modelKey, type ModelStatus } from '../forecast/service.ts';
+import { chopInfo, ForecastService, modelKey, type ModelDetail, type ModelStatus } from '../forecast/service.ts';
 
 export type RuntimeName = 'Cloudflare' | 'Docker';
 export type Role = 'active' | 'standby';
@@ -1287,6 +1287,11 @@ export class Engine {
   forecastPanel(): { settings: UserSettings['forecast']; models: ModelStatus[]; now: number } {
     const s = this.store.settings();
     return { settings: s.forecast, models: this.forecast.status(this.watchedTimeframes(), s, this.now()), now: this.now() };
+  }
+
+  /** One model's detail view in the control panel; null when there is no such model. */
+  forecastModel(symbol: string, tf: Timeframe): ModelDetail | null {
+    return this.forecast.detail(symbol, tf, this.watchedTimeframes(), this.store.settings(), this.now());
   }
 
   /** Turns one coin-timeframe model on or off (control panel). */

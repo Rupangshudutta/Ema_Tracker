@@ -15,7 +15,7 @@ import { confidenceOf, emptySums, evaluateSlice, rangeLoss, summarise, testStart
 import { contiguousSegments, labelCross, replayCrosses } from './events.ts';
 import { featuresAt, isChoppy, seriesIndicators } from './features.ts';
 import { adx, choppiness } from './indicators.ts';
-import { forecast, type Forecast, type LabeledEvent } from './model.ts';
+import { forecast, type Forecast, type LabeledEvent, type Range } from './model.ts';
 import { csvRow, renderForecast, type ChopInfo } from './render.ts';
 
 const DAY_MS = 86_400_000;
@@ -98,6 +98,37 @@ export interface ModelStatus {
   windowBars: number;
 }
 
+/** What one model learned from its finished runs on one side (percent of entry; bars of its timeframe). */
+export interface RunStats {
+  runs: number;
+  maxRun: Range;
+  windowClose: number;
+  runBars: number;
+  /** Share of runs that reached +1% in the cross direction, and share that hit the length cap. */
+  reach1: number;
+  capped: number;
+}
+
+/** The detail view of one model in the control panel: the real data behind its card. */
+export interface ModelDetail {
+  model: ModelStatus;
+  history: { firstStart: number | null; lastStart: number | null; candles: number; depthDays: number; wantedFrom: number | null; done: boolean; btcReady: boolean };
+  replay: { replayedTo: number | null; marginPct: number | null; windowBars: number | null; done: { up: number; down: number }; open: number; stopped: number; choppy: number; replayed: number; live: number };
+  learned: { up: RunStats | null; down: RunStats | null };
+  test: { startedAt: number | null; up: SideTest; down: SideTest };
+  recentRuns: { candleStart: number; direction: Direction; source: 'replay' | 'live'; status: 'open' | 'done' | 'stopped'; choppy: boolean; hidden: boolean; maxRun: number | null; windowClose: number | null; runBars: number | null; runCapped: boolean }[];
+  forecasts: { candleStart: number; createdAt: number; direction: Direction; kind: string; confidence: string; choppy: boolean; hidden: boolean; maxRun: Range | null; windowClose: number | null; runBars: number | null; scoredAt: number | null; actualMaxRun: number | null; actualWindowClose: number | null; inside: boolean | null }[];
+}
+
+export interface SideTest {
+  /** 0 to 1 for the test under way (1 when finished), the runs it tests and the runs the side had. */
+  progress: number;
+  tests: number;
+  runs: number;
+  /** The last finished test of this side. */
+  result: WalkForwardResult | null;
+}
+
 export interface StepReport {
   calls: number;
   labelled: number;
@@ -129,6 +160,36 @@ const parseEval = (json: string | null): EvalState | null => {
     return null;
   }
 };
+
+const safeJson = <T>(text: string | null): T | null => {
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+};
+
+const quantile = (sorted: readonly number[], q: number): number => {
+  const pos = (sorted.length - 1) * q;
+  const lo = Math.floor(pos);
+  return sorted[lo]! + (sorted[Math.ceil(pos)]! - sorted[lo]!) * (pos - lo);
+};
+
+/** Plain summary of finished runs (no model): what the coin's crosses on this side actually did. */
+function runStats(events: readonly LabeledEvent[]): RunStats | null {
+  if (!events.length) return null;
+  const sorted = (pick: (e: LabeledEvent) => number): number[] => events.map(pick).filter(Number.isFinite).sort((a, b) => a - b);
+  const maxRun = sorted(e => e.labels.mfePct);
+  return {
+    runs: events.length,
+    maxRun: { p25: quantile(maxRun, 0.25), p50: quantile(maxRun, 0.5), p75: quantile(maxRun, 0.75) },
+    windowClose: quantile(sorted(e => e.labels.windowClosePct), 0.5),
+    runBars: quantile(sorted(e => e.labels.runBars), 0.5),
+    reach1: events.filter(e => e.labels.mfePct >= 1).length / events.length,
+    capped: events.filter(e => e.labels.runCapped).length / events.length
+  };
+}
 
 const closedOnly = (candles: readonly Candle[], tf: Timeframe, now: number): Candle[] => candles.filter(c => Number.isFinite(c.start) && c.close > 0 && c.start + TIMEFRAME_MS[tf] <= now);
 
@@ -743,6 +804,74 @@ export class ForecastService {
     for (const [symbol, tfs] of watched) for (const tf of tfs) add(symbol, tf, rows.get(modelKey(symbol, tf)) ?? null);
     for (const r of rows.values()) add(r.symbol, r.timeframe, r);
     return out.sort((a, b) => Number(b.watched) - Number(a.watched) || a.symbol.localeCompare(b.symbol) || TIMEFRAME_MS[a.timeframe] - TIMEFRAME_MS[b.timeframe]);
+  }
+
+  /** The real data behind one model's card (history, replay, what it learned, its test, live forecasts). */
+  detail(symbol: string, tf: Timeframe, watched: ReadonlyMap<string, readonly Timeframe[]>, s: UserSettings, now: number): ModelDetail | null {
+    const model = this.status(watched, s, now).find(m => m.symbol === symbol && m.timeframe === tf);
+    if (!model) return null;
+    const row = this.db.series(symbol, tf);
+    const btc = symbol === BTC_SYMBOL ? row : this.db.series(BTC_SYMBOL, tf);
+    const replay = { replayedTo: row?.replayTo ?? null, marginPct: row?.replayMargin ?? null, windowBars: row?.replayWindow ?? null, done: { up: 0, down: 0 }, open: 0, stopped: 0, choppy: 0, replayed: 0, live: 0 };
+    for (const c of this.db.modelCounts(symbol, tf)) {
+      if (c.status === 'done') replay.done[c.direction === 'up' ? 'up' : 'down'] += c.n;
+      else if (c.status === 'open') replay.open += c.n;
+      else replay.stopped += c.n;
+      if (c.choppy) replay.choppy += c.n;
+      if (c.source === 'live') replay.live += c.n;
+      else replay.replayed += c.n;
+    }
+    const margin = s.signal.marginPct;
+    const learned = { up: runStats(this.db.doneEvents(symbol, tf, 'up', margin, OWN_LIMIT)), down: runStats(this.db.doneEvents(symbol, tf, 'down', margin, OWN_LIMIT)) };
+    const ev = parseEval(row?.evalJson ?? null);
+    const side = (d: Direction): SideTest => {
+      const x = ev?.[d] ?? null;
+      const start = x ? testStart(x.total) : 0;
+      const tests = x ? Math.min(EVAL_MAX_TESTS, x.total - start) : 0;
+      const progress = x?.result ? 1 : x && x.total > 0 ? Math.max(0, (x.next - Math.max(start, x.total - EVAL_MAX_TESTS)) / Math.max(1, tests)) : 0;
+      return { progress, tests, runs: x?.total ?? 0, result: ev?.last[d] ?? null };
+    };
+    const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    return {
+      model,
+      history: { firstStart: row?.firstStart ?? null, lastStart: row?.lastStart ?? null, candles: model.candles, depthDays: FORECAST_RULES[tf].depthDays, wantedFrom: row?.backfillFrom ?? null, done: row?.backfillDone ?? false, btcReady: btc?.backfillDone ?? false },
+      replay,
+      learned,
+      test: { startedAt: ev?.startedAt ?? null, up: side('up'), down: side('down') },
+      recentRuns: this.db.recentEvents(symbol, tf, 20).map(e => ({
+        candleStart: e.candleStart,
+        direction: e.direction,
+        source: e.source,
+        status: e.status,
+        choppy: e.choppy,
+        hidden: e.hidden,
+        maxRun: e.labels ? e.labels.mfePct : null,
+        windowClose: e.labels ? e.labels.windowClosePct : null,
+        runBars: e.labels ? e.labels.runBars : null,
+        runCapped: e.labels?.runCapped ?? false
+      })),
+      forecasts: this.db.recentForecasts(symbol, tf, 20).map(f => {
+        const body = safeJson<{ forecast?: Forecast } | null>(f.body);
+        const score = safeJson<{ maxRun?: number; windowClose?: number; inside?: boolean } | null>(f.score);
+        const fc = body?.forecast ?? null;
+        return {
+          candleStart: f.candleStart,
+          createdAt: f.createdAt,
+          direction: f.direction === 'down' ? 'down' : 'up',
+          kind: f.kind,
+          confidence: f.confidence,
+          choppy: f.choppy === 1,
+          hidden: f.hidden === 1,
+          maxRun: fc ? fc.maxRun : null,
+          windowClose: fc ? num(fc.windowClose.p50) : null,
+          runBars: fc ? num(fc.runBars.p50) : null,
+          scoredAt: f.scoredAt,
+          actualMaxRun: num(score?.maxRun),
+          actualWindowClose: num(score?.windowClose),
+          inside: typeof score?.inside === 'boolean' ? score.inside : null
+        };
+      })
+    };
   }
 
   /** The forecasts scored in [from, to) as a CSV file, and the one-line summary for the daily report. */

@@ -351,6 +351,25 @@ export class ForecastDb {
     return this.sql.all<{ at: number | null }>('SELECT MAX(f.created_at) AS at FROM fc_forecast f JOIN fc_event e ON e.id = f.event_id WHERE e.symbol = ? AND e.timeframe = ?', symbol, tf)[0]?.at ?? null;
   }
 
+  /** One model's events counted by source, status, side and choppy (the panel's detail view). */
+  modelCounts(symbol: string, tf: Timeframe): { source: string; status: string; direction: string; choppy: number; n: number }[] {
+    return this.sql.all('SELECT source, status, direction, choppy, COUNT(*) AS n FROM fc_event WHERE symbol = ? AND timeframe = ? GROUP BY source, status, direction, choppy', symbol, tf);
+  }
+
+  /** One model's newest events (any status), newest first. */
+  recentEvents(symbol: string, tf: Timeframe, limit: number): StoredEvent[] {
+    return this.sql.all<EventDbRow>(`SELECT ${EVENT_COLUMNS} FROM fc_event WHERE symbol = ? AND timeframe = ? ORDER BY candle_start DESC LIMIT ?`, symbol, tf, limit).map(toEvent);
+  }
+
+  /** One model's newest forecasts with their event and, once the run finished, the score. Newest first. */
+  recentForecasts(symbol: string, tf: Timeframe, limit: number): { eventId: string; createdAt: number; kind: string; confidence: string; body: string; scoredAt: number | null; score: string | null; direction: string; candleStart: number; choppy: number; hidden: number }[] {
+    return this.sql.all(
+      `SELECT f.event_id AS eventId, f.created_at AS createdAt, f.kind, f.confidence, f.body, f.scored_at AS scoredAt, f.score, e.direction, e.candle_start AS candleStart, e.choppy, e.hidden
+         FROM fc_forecast f JOIN fc_event e ON e.id = f.event_id WHERE e.symbol = ? AND e.timeframe = ? ORDER BY f.created_at DESC LIMIT ?`,
+      symbol, tf, limit
+    );
+  }
+
   /** Drops candle chunks of coins not watched since `before` (their small event rows stay). */
   pruneUnwatched(before: number): void {
     for (const s of this.allSeries()) {
