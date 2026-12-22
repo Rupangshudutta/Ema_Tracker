@@ -123,6 +123,8 @@ const SETUP_VERSION = '2';
 const seriesKey = (symbol: string, tf: Timeframe): string => `${symbol}|${tf}`;
 const describeDelta = (e: DeltaFailure): string =>
   e.kind === 'rate-limited' ? `rate limited for ${Math.round(e.retryAfterMs / 1000)} s` : e.kind === 'http' ? `HTTP ${e.status}` : e.kind === 'timeout' ? 'timeout' : `${e.kind}: ${e.message}`;
+/** Errors that mean Cloudflare has replaced or reset this Durable Object instance. */
+const REPLACED = /no longer active|reset because its code was updated|Network connection lost|caused object to be reset/i;
 const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 class Budget {
@@ -1552,6 +1554,13 @@ export class Engine {
   }
 
   private fault(where: string, err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err);
+    if (REPLACED.test(message)) {
+      // Cloudflare replaced this instance (runtime update, deploy, live logs switched on): the new instance has
+      // taken over and repeats this run, and everything already stored stays. Expected now and then, so a warning.
+      this.print(`WARN ${where}: replaced by a new instance (${message})`);
+      return; // this instance may no longer write to storage
+    }
     const detail = err instanceof Error ? `${err.message}${err.stack ? `\n${err.stack.split('\n').slice(1, 4).join('\n')}` : ''}` : String(err);
     this.print(`ERROR ${where}: ${detail}`);
     try {
