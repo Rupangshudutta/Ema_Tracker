@@ -87,6 +87,7 @@ export const FORECAST_APP_HTML = `<!doctype html>
 <header>
   <h1>Forecast models</h1>
   <p id="meta" class="hint">Loading…</p>
+  <p id="usage" class="hint"></p>
 </header>
 <main>
   <h2>Settings</h2>
@@ -496,6 +497,15 @@ export const FORECAST_APP_JS = String.raw`(function () {
   function render() {
     var d = state.data;
     document.getElementById('meta').textContent = (d.settings.enabled ? 'Forecast is on' : 'Forecast is off') + ' · ' + d.models.length + ' model' + (d.models.length === 1 ? '' : 's') + (d.role !== 'active' ? ' · this engine is on standby' : '');
+    var u = document.getElementById('usage');
+    if (d.usage) {
+      var n = function (v) { return Math.round(v).toLocaleString('en-US'); };
+      u.textContent = (d.paused ? '⏸ Forecast work is paused until 00:00 UTC (05:30 IST) to stay inside Cloudflare\'s free daily limits; alerts keep running. ' : '') +
+        'Storage today (UTC): ' + n(d.usage.written) + ' rows written, ' + n(d.usage.read) + ' read. Forecast work pauses at ' + n(d.limits.written) + ' written or ' + n(d.limits.read) + ' read (free limits 100,000 and 5,000,000).';
+      u.style.color = d.paused ? 'var(--warn)' : '';
+    } else {
+      u.textContent = '';
+    }
     renderSettings();
     renderModels();
   }
@@ -519,10 +529,14 @@ export const FORECAST_APP_JS = String.raw`(function () {
     });
   }
   load();
+  // Refreshes read storage, and Cloudflare's free plan counts rows read per day: the list once a minute, a detail
+  // view every two minutes, and nothing while the panel is hidden.
+  var ticks = 0;
   setInterval(function () {
+    ticks++;
     if (state.busy || document.visibilityState !== 'visible') return;
-    if (state.detail) loadDetail();
+    if (state.detail) { if (ticks % 2 === 0) loadDetail(); }
     else load();
-  }, 30000);
+  }, 60000);
 })();
 `;

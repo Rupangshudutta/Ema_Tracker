@@ -103,6 +103,14 @@ minute's alert run), history pieces taking turns with replay and test pieces: a 
 its own history (and BTC's on that timeframe) is in, without waiting for other coins' history. History for a new coin
 therefore loads over minutes to hours, and tests take longer; the panel shows how far each one is.
 
+**Daily limits**: Cloudflare's free plan allows 100,000 rows written and 5,000,000 rows read a day for the whole
+account (reset at 00:00 UTC, 05:30 IST); past either one storage calls can fail, alerts included. The Durable Object
+meters every statement (and each alarm) and forecast work pauses for the rest of the UTC day once the day's total
+reaches 60,000 rows written or 3,000,000 read, leaving the rest for alerts. The first replay of a year of crosses for
+many coins can take more than one day's share; it then carries on the next day. The panel shows today's counts. The
+panel itself reads little: run counts are refreshed every 10 minutes, the list every minute and a model's detail every
+two minutes, only while it is open.
+
 Code in `core/forecast`; requirements in issue #4; every setting in [docs/SETTINGS_REFERENCE.md](docs/SETTINGS_REFERENCE.md).
 
 **Before a rollback to older code**: turn Forecast off and Auto add on first. Older code does not know those settings

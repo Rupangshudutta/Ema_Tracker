@@ -7,7 +7,7 @@ import { SYSTEM } from '../../core/config/settings.ts';
 import { Engine } from '../../core/app/engine.ts';
 import type { FeedOpener } from '../../core/app/feed.ts';
 import { handleHttp } from '../../core/app/http.ts';
-import type { SqlDriver, SqlValue } from '../../core/store/sql.ts';
+import { utcDay, type SqlDriver, type SqlUsage, type SqlValue } from '../../core/store/sql.ts';
 import { Store } from '../../core/store/store.ts';
 
 export const VERSION = '2.1.0';
@@ -21,18 +21,40 @@ const WATCHDOG_MAX_ALARM_DELAY_MS = 2 * 60_000;
 type SecretName = 'TELEGRAM_BOT_TOKEN' | 'TELEGRAM_CHAT_ID' | 'TELEGRAM_ADMIN_USER_IDS' | 'TELEGRAM_WEBHOOK_SECRET' | 'HEALTHCHECK_PING_URL';
 type TrackerEnv = Env & Partial<Record<SecretName, string>>;
 
-function durableSql(storage: DurableObjectStorage): SqlDriver {
+/**
+ * SQLite with a meter: every statement's rows read and written (Cloudflare's own counts, the ones its free plan
+ * limits per day) are added up per UTC day, so forecast work can stop well before a limit that would also stop alerts.
+ */
+function durableSql(storage: DurableObjectStorage, meter: SqlUsage): SqlDriver {
+  const add = (cursor: SqlStorageCursor<Record<string, SqlStorageValue>>): void => {
+    const day = utcDay(Date.now());
+    if (meter.day !== day) Object.assign(meter, { day, read: 0, written: 0 });
+    meter.read += cursor.rowsRead;
+    meter.written += cursor.rowsWritten;
+  };
   return {
     all<T>(sql: string, ...params: SqlValue[]): T[] {
-      return storage.sql.exec(sql, ...params).toArray() as unknown as T[];
+      const cursor = storage.sql.exec(sql, ...params);
+      const rows = cursor.toArray() as unknown as T[];
+      add(cursor);
+      return rows;
     },
     run(sql: string, ...params: SqlValue[]): boolean {
       const cursor = storage.sql.exec(sql, ...params);
       cursor.toArray();
+      add(cursor);
       return cursor.rowsWritten > 0;
     },
     transaction<T>(fn: () => T): T {
       return storage.transactionSync(fn);
+    },
+    usage(now: number): SqlUsage {
+      return meter.day === utcDay(now) ? { ...meter } : { day: utcDay(now), read: 0, written: 0 };
+    },
+    restoreUsage(u: SqlUsage): void {
+      if (u.day !== utcDay(Date.now())) return;
+      meter.read = Math.max(meter.read, 0) + u.read;
+      meter.written = Math.max(meter.written, 0) + u.written;
     }
   };
 }
@@ -77,6 +99,8 @@ const openFeed: FeedOpener = async callbacks => {
 export class Tracker extends DurableObject<Env> {
   private readonly engine: Engine;
   private alarmAt: number | null = null;
+  /** Today's rows read and written (each setAlarm is billed as one row written, so it is counted here too). */
+  private readonly meter: SqlUsage = { day: utcDay(Date.now()), read: 0, written: 0 };
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -95,7 +119,7 @@ export class Tracker extends DurableObject<Env> {
     );
     const id = env.CF_VERSION_METADATA?.id;
     this.engine = new Engine(
-      new Store(durableSql(ctx.storage)),
+      new Store(durableSql(ctx.storage, this.meter)),
       {
         runtime: 'Cloudflare',
         version: id ? `${VERSION} (${id.slice(0, 8)})` : VERSION,
@@ -142,6 +166,9 @@ export class Tracker extends DurableObject<Env> {
 
   private async setAlarm(at: number): Promise<void> {
     this.alarmAt = at;
+    const day = utcDay(Date.now());
+    if (this.meter.day !== day) Object.assign(this.meter, { day, read: 0, written: 0 });
+    this.meter.written++;
     await this.ctx.storage.setAlarm(at);
   }
 }

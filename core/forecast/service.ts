@@ -35,6 +35,8 @@ const EVAL_MAX_TESTS = 150;
 const EVAL_EVERY_MS = 7 * DAY_MS;
 /** Loaded event lists are reused for this long (a forecast does not need the run that finished a minute ago). */
 const CACHE_MS = 15 * 60_000;
+/** The control panel's run counts are read again at most this often. */
+const COUNTS_CACHE_MS = 10 * 60_000;
 /** Candle history of coins that have not been watched for this long is deleted (their events stay). */
 const PRUNE_AFTER_MS = 180 * DAY_MS;
 /** Live crosses older than this get no forecast any more (the alert is long gone). */
@@ -201,6 +203,7 @@ export class ForecastService {
   private cursor = 0;
   /** Alternates history pieces with model pieces (replay, test). */
   private turn = 0;
+  private eventCountsCache: { at: number; rows: ReturnType<ForecastDb['eventCounts']> } | null = null;
   /** Candle closes waiting to be stored, and crosses waiting for their features (one per run, after the alerts). */
   private closes: { symbol: string; tf: Timeframe; candles: Candle[]; crosses: readonly CloseCross[]; marginPct: number; chop: ChopInfo | null }[] = [];
   private pending: { symbol: string; tf: Timeframe; cross: CloseCross; marginPct: number; chop: ChopInfo | null }[] = [];
@@ -544,6 +547,12 @@ export class ForecastService {
     }
   }
 
+  /** Drops queued closes and forecasts (forecast work paused for the day); a later close loads any gap again. */
+  dropQueued(): void {
+    this.closes = [];
+    this.pending = [];
+  }
+
   /** Forecast switched off: open runs are stopped (kept, not used). Switched on: they are measured again. */
   setEnabled(on: boolean): void {
     this.closes = [];
@@ -750,7 +759,9 @@ export class ForecastService {
 
   status(watched: ReadonlyMap<string, readonly Timeframe[]>, s: UserSettings, now: number): ModelStatus[] {
     const counts = new Map<string, { up: number; down: number; open: number }>();
-    for (const c of this.db.eventCounts()) {
+    // Counting every stored run reads every run (rows read count against the free plan), so the count is kept a while.
+    if (!this.eventCountsCache || now - this.eventCountsCache.at >= COUNTS_CACHE_MS || now < this.eventCountsCache.at) this.eventCountsCache = { at: now, rows: this.db.eventCounts() };
+    for (const c of this.eventCountsCache.rows) {
       const k = `${c.symbol}|${c.timeframe}`;
       const v = counts.get(k) ?? { up: 0, down: 0, open: 0 };
       if (c.status === 'done' && c.direction === 'up') v.up += c.n;

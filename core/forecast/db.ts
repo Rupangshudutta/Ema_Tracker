@@ -48,6 +48,9 @@ export type StoredLabels = EventLabels & { windowBars: number };
 
 export const eventId = (symbol: string, tf: Timeframe, candleStart: number, direction: Direction): string => `${symbol}|${tf}|${candleStart}|${direction}`;
 
+/** Key range of one model's event ids ("SYMBOL|tf|..."; "}" sorts right after "|"). */
+const modelRange = (symbol: string, tf: Timeframe): [string, string] => [`${symbol}|${tf}|`, `${symbol}|${tf}}`];
+
 type CandleTuple = [number, number, number, number, number, number];
 
 interface EventDbRow {
@@ -338,17 +341,16 @@ export class ForecastDb {
 
   /** Inside-range share of the last `limit` scored forecasts of one coin and timeframe. */
   recentInside(symbol: string, tf: Timeframe, limit: number): { n: number; inside: number } {
-    const rows = this.sql.all<{ score: string }>(
-      `SELECT f.score FROM fc_forecast f JOIN fc_event e ON e.id = f.event_id WHERE e.symbol = ? AND e.timeframe = ? AND f.scored_at IS NOT NULL ORDER BY f.scored_at DESC LIMIT ?`,
-      symbol, tf, limit
-    );
+    // A key range on the forecast table (ids start with "SYMBOL|tf|") reads only this model's forecasts; a join
+    // through the event table would read every run of the model (rows read count against the free plan).
+    const rows = this.sql.all<{ score: string }>('SELECT score FROM fc_forecast WHERE event_id >= ? AND event_id < ? AND scored_at IS NOT NULL ORDER BY scored_at DESC LIMIT ?', ...modelRange(symbol, tf), limit);
     let inside = 0;
     for (const r of rows) if ((JSON.parse(r.score) as { inside?: boolean }).inside) inside++;
     return { n: rows.length, inside };
   }
 
   lastForecastAt(symbol: string, tf: Timeframe): number | null {
-    return this.sql.all<{ at: number | null }>('SELECT MAX(f.created_at) AS at FROM fc_forecast f JOIN fc_event e ON e.id = f.event_id WHERE e.symbol = ? AND e.timeframe = ?', symbol, tf)[0]?.at ?? null;
+    return this.sql.all<{ at: number | null }>('SELECT MAX(created_at) AS at FROM fc_forecast WHERE event_id >= ? AND event_id < ?', ...modelRange(symbol, tf))[0]?.at ?? null;
   }
 
   /** One model's events counted by source, status, side and choppy (the panel's detail view). */
@@ -365,8 +367,8 @@ export class ForecastDb {
   recentForecasts(symbol: string, tf: Timeframe, limit: number): { eventId: string; createdAt: number; kind: string; confidence: string; body: string; scoredAt: number | null; score: string | null; direction: string; candleStart: number; choppy: number; hidden: number }[] {
     return this.sql.all(
       `SELECT f.event_id AS eventId, f.created_at AS createdAt, f.kind, f.confidence, f.body, f.scored_at AS scoredAt, f.score, e.direction, e.candle_start AS candleStart, e.choppy, e.hidden
-         FROM fc_forecast f JOIN fc_event e ON e.id = f.event_id WHERE e.symbol = ? AND e.timeframe = ? ORDER BY f.created_at DESC LIMIT ?`,
-      symbol, tf, limit
+         FROM fc_forecast f CROSS JOIN fc_event e ON e.id = f.event_id WHERE f.event_id >= ? AND f.event_id < ? ORDER BY f.created_at DESC LIMIT ?`,
+      ...modelRange(symbol, tf), limit
     );
   }
 
