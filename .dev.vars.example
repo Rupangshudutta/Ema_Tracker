@@ -25,3 +25,7 @@ TELEGRAM_WEBHOOK_SECRET=
 
 # Your Healthchecks.io ping URL (treat it as a secret: anyone with it can fake "alive").
 HEALTHCHECK_PING_URL=
+
+# Optional. Key of the weekly forecast tuner (GitHub Actions, same value as the repository secret FORECAST_API_KEY).
+# 32 to 256 letters, digits, _ or -; make one with: openssl rand -hex 32
+FORECAST_API_KEY=

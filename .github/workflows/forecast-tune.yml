@@ -1,0 +1,52 @@
+# Weekly forecast tuning (phase 1 of the neural network plan): downloads the bot's finished crosses from the Worker,
+# searches the forecast model's settings per timeframe and uploads only those that beat the settings in use by 2% or
+# more on crosses the search never saw. Free on GitHub-hosted runners for this public repository.
+#
+# Needs the repository secret FORECAST_API_KEY (the same value as the Worker secret of that name). Until it is set,
+# the job says so and ends without failing. Optional repository variable FORECAST_BASE_URL (default: the Worker URL
+# in wrangler.jsonc). The log and the job summary hold scores and settings only, never the crosses.
+name: Forecast tuning
+
+on:
+  schedule:
+    - cron: '30 20 * * 0' # Sundays 20:30 UTC = Mondays 02:00 IST
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Upload the settings that pass'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forecast-tune
+  cancel-in-progress: false
+
+jobs:
+  tune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      # The tuner uses no npm packages, so there is nothing to install.
+      - name: Tune
+        env:
+          FORECAST_API_KEY: ${{ secrets.FORECAST_API_KEY }}
+          FORECAST_BASE_URL: ${{ vars.FORECAST_BASE_URL }}
+          APPLY: ${{ github.event_name == 'schedule' || inputs.apply }}
+        run: |
+          if [ "$APPLY" = "true" ]; then flag=--apply; else flag=; fi
+          node scripts/forecast-tune.ts $flag --minutes=60 --out=tune-result.json --summary="$GITHUB_STEP_SUMMARY"
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forecast-tune-result
+          path: tune-result.json
+          if-no-files-found: ignore
+          retention-days: 30

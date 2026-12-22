@@ -77,8 +77,9 @@ export function distance(s: Scaler, features: readonly FeatureName[], a: Feature
 }
 
 /**
- * Example weights: every example gets 0.5/N and each of the k nearest gets another 0.5/k (the Forecast v4 blend),
- * then each is multiplied by a recency factor (halves every halfLifeDays) and the total is normalised to 1.
+ * Example weights: every example gets uniformShare/N and each of the k nearest gets another (1 - uniformShare)/k (0.5
+ * each by default, the Forecast v4 blend), then each is multiplied by a recency factor (halves every halfLifeDays) and
+ * the total is normalised to 1.
  */
 export function neighbourWeights(history: readonly LabeledEvent[], x: Features, nowMs: number, cfg: ModelConfig): { weights: number[]; k: number } {
   const n = history.length;
@@ -111,8 +112,8 @@ export function neighbourWeights(history: readonly LabeledEvent[], x: Features, 
     }
     best[pos] = i;
   }
-  const w = new Array<number>(n).fill(0.5 / n);
-  for (const i of best) w[i]! += 0.5 / k;
+  const w = new Array<number>(n).fill(cfg.uniformShare / n);
+  for (const i of best) w[i]! += (1 - cfg.uniformShare) / k;
   const dayMs = 86_400_000;
   let total = 0;
   for (let i = 0; i < n; i++) {
@@ -197,15 +198,17 @@ export function forecast(own: readonly LabeledEvent[], pooled: readonly LabeledE
   const atrNow = x.atr_pct;
   const w = samples.map(s => s.w);
   const inAtr = (pick: (l: EventLabels) => number): number[] => samples.map(s => (pick(s.e.labels) / s.e.features.atr_pct) * atrNow);
-  const range = (values: number[]): Range => {
+  // bandScale moves the 25% and 75% levels toward or away from the median; a move that cannot go below 0 is kept at 0.
+  const range = (values: number[], floor = Number.NEGATIVE_INFINITY): Range => {
     const [p25, p50, p75] = weightedQuantiles(values, w, [0.25, 0.5, 0.75]) as [number, number, number];
-    return { p25, p50, p75 };
+    if (cfg.bandScale === 1) return { p25, p50, p75 };
+    return { p25: Math.max(floor, p50 - cfg.bandScale * (p50 - p25)), p50, p75: p50 + cfg.bandScale * (p75 - p50) };
   };
   const maxRun = inAtr(l => l.mfePct);
   const reach = (level: number): number => samples.reduce((acc, s, i) => acc + (maxRun[i]! >= level ? s.w : 0), 0) / w.reduce((a, b) => a + b, 0);
   return {
-    maxRun: range(maxRun),
-    windowMax: range(inAtr(l => l.windowMaxPct)),
+    maxRun: range(maxRun, 0),
+    windowMax: range(inAtr(l => l.windowMaxPct), 0),
     windowClose: range(inAtr(l => l.windowClosePct)),
     runBars: range(samples.map(s => s.e.labels.runBars)),
     barsToPeak: weightedQuantile(samples.map(s => s.e.labels.barsToPeak), w, 0.5),

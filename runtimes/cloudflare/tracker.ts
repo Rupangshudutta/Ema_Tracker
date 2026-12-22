@@ -18,7 +18,7 @@ const UPGRADE_TIMEOUT_MS = 10_000;
 const WATCHDOG_MAX_ALARM_DELAY_MS = 2 * 60_000;
 
 /** Secrets are set in the Cloudflare dashboard, so `wrangler types` cannot see them; they are optional here. */
-type SecretName = 'TELEGRAM_BOT_TOKEN' | 'TELEGRAM_CHAT_ID' | 'TELEGRAM_ADMIN_USER_IDS' | 'TELEGRAM_WEBHOOK_SECRET' | 'HEALTHCHECK_PING_URL';
+type SecretName = 'TELEGRAM_BOT_TOKEN' | 'TELEGRAM_CHAT_ID' | 'TELEGRAM_ADMIN_USER_IDS' | 'TELEGRAM_WEBHOOK_SECRET' | 'HEALTHCHECK_PING_URL' | 'FORECAST_API_KEY';
 type TrackerEnv = Env & Partial<Record<SecretName, string>>;
 
 /**
@@ -113,7 +113,8 @@ export class Tracker extends DurableObject<Env> {
         TELEGRAM_WEBHOOK_SECRET: e.TELEGRAM_WEBHOOK_SECRET,
         HEALTHCHECK_PING_URL: e.HEALTHCHECK_PING_URL,
         RUNTIME_ROLE: e.RUNTIME_ROLE,
-        PUBLIC_BASE_URL: e.PUBLIC_BASE_URL
+        PUBLIC_BASE_URL: e.PUBLIC_BASE_URL,
+        FORECAST_API_KEY: e.FORECAST_API_KEY
       },
       'active'
     );

@@ -11,7 +11,7 @@
 
 | Secret | Where |
 | --- | --- |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `HEALTHCHECK_PING_URL` (and optional `TELEGRAM_ADMIN_USER_IDS`, `TELEGRAM_WEBHOOK_SECRET`) | Cloudflare: Workers & Pages → ema-tracker → Settings → Variables and Secrets, type **Secret** (a plain variable is wiped by the next deploy) |
+| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `HEALTHCHECK_PING_URL` (and optional `TELEGRAM_ADMIN_USER_IDS`, `TELEGRAM_WEBHOOK_SECRET`, `FORECAST_API_KEY`) | Cloudflare: Workers & Pages → ema-tracker → Settings → Variables and Secrets, type **Secret** (a plain variable is wiped by the next deploy) |
 | The same values for the Docker spare | `.env.docker` on the machine that runs it (git-ignored) |
 | Local testing | `.dev.vars` (git-ignored) |
 

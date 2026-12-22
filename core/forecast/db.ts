@@ -372,6 +372,27 @@ export class ForecastDb {
     );
   }
 
+  /**
+   * Finished crosses in id order after `afterId`, for the weekly tuner's download (one page per call; a page reads
+   * about `limit` rows, and the whole table once per download).
+   */
+  exportDone(afterId: string, marginPct: number, limit: number): { id: string; symbol: string; timeframe: string; direction: string; candleStart: number; features: string; labels: string }[] {
+    return this.sql.all(
+      `SELECT id, symbol, timeframe, direction, candle_start AS candleStart, features, labels FROM fc_event WHERE id > ? AND status = 'done' AND labels IS NOT NULL AND ${sameMargin} ORDER BY id LIMIT ?`,
+      afterId, marginPct, limit
+    );
+  }
+
+  /** Tuned model settings by timeframe (one meta row; the tuner replaces it). */
+  tuning(): string | null {
+    return this.sql.all<{ value: string }>("SELECT value FROM meta WHERE key = 'fc_tuning'")[0]?.value ?? null;
+  }
+
+  setTuning(json: string | null): void {
+    if (json === null) this.sql.run("DELETE FROM meta WHERE key = 'fc_tuning'");
+    else this.sql.run("INSERT INTO meta (key, value) VALUES ('fc_tuning', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", json);
+  }
+
   /** Drops candle chunks of coins not watched since `before` (their small event rows stay). */
   pruneUnwatched(before: number): void {
     for (const s of this.allSeries()) {

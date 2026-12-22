@@ -11,6 +11,12 @@ export interface RuntimeEnv {
   healthcheckPingUrl: string | null;
   role: RuntimeRole;
   publicBaseUrl: string | null;
+  /**
+   * Key of the weekly forecast tuner's two endpoints (/api/forecast/export and /api/forecast/tuning). Optional: when
+   * it is unset or not a valid key (32 to 256 letters, digits, _ or -) those endpoints answer 404 and nothing else
+   * changes, because a missing extra must never stop the alerts.
+   */
+  forecastApiKey: string | null;
 }
 
 export type EnvResult = { ok: true; value: RuntimeEnv } | { ok: false; errors: string[] };
@@ -18,6 +24,7 @@ export type EnvResult = { ok: true; value: RuntimeEnv } | { ok: false; errors: s
 const NUMERIC_ID = /^-?\d+$/;
 const BOT_TOKEN = /^\d+:[A-Za-z0-9_-]{30,}$/;
 const WEBHOOK_SECRET = /^[A-Za-z0-9_-]{1,256}$/;
+const FORECAST_API_KEY = /^[A-Za-z0-9_-]{32,256}$/;
 
 const WHERE = 'add it in Cloudflare (Settings > Variables and Secrets, type Secret), or in .env.docker for the Docker spare';
 
@@ -82,9 +89,12 @@ export function parseRuntimeEnv(raw: Readonly<Record<string, string | undefined>
   const healthcheckPingUrl = optionalHttpsUrl(get('HEALTHCHECK_PING_URL'), 'HEALTHCHECK_PING_URL', errors);
   const publicBaseUrl = optionalHttpsUrl(get('PUBLIC_BASE_URL'), 'PUBLIC_BASE_URL', errors);
 
+  const forecastKey = cleanPasted(get('FORECAST_API_KEY'), 'FORECAST_API_KEY');
+  const forecastApiKey = FORECAST_API_KEY.test(forecastKey) ? forecastKey : null;
+
   if (errors.length) return { ok: false, errors };
   return {
     ok: true,
-    value: { telegramBotToken: token, telegramChatId: chatId, adminUserIds: admins, telegramWebhookSecret: webhookSecret, healthcheckPingUrl, role: role as RuntimeRole, publicBaseUrl }
+    value: { telegramBotToken: token, telegramChatId: chatId, adminUserIds: admins, telegramWebhookSecret: webhookSecret, healthcheckPingUrl, role: role as RuntimeRole, publicBaseUrl, forecastApiKey }
   };
 }

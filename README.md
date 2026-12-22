@@ -111,6 +111,31 @@ many coins can take more than one day's share; it then carries on the next day. 
 panel itself reads little: run counts are refreshed every 10 minutes, the list every minute and a model's detail every
 two minutes, only while it is open; while forecast work is paused the run counts are not read again.
 
+**Weekly tuning** (phase 1 of the neural network plan): every Monday at 02:00 IST a GitHub Actions job
+(`.github/workflows/forecast-tune.yml`, free for this public repository) downloads the finished crosses from the
+Worker and searches the model's settings per timeframe: which of the 16 features it compares, how much weight all past
+crosses get against the nearest ones, how fast old crosses count less, how many neighbours it reads, the pool weight
+and the width of the 25 to 75% band. Each coin's crosses are split in time: the search runs on the third quarter and
+the winner is judged once on the newest quarter, which the search never saw. A setting is uploaded only if it beats
+the one in use by 2% or more there, on at least 100 crosses, with the band holding 35 to 65% of actual runs. The
+Worker uses it from the next forecast and each model on that timeframe starts its test again. The panel's Tuned
+settings section shows what is in use and has a Default button per timeframe. Run it by hand from the Actions tab
+(Forecast tuning, Run workflow) or on a PC:
+`FORECAST_API_KEY=... node scripts/forecast-tune.ts` (add `--apply` to upload, `--save=crosses.json` to keep the
+download, `--input=crosses.json` to tune it offline). The download reads about one row per finished cross, in pages of
+500, and waits while forecast work is paused for the day's limits.
+
+To switch it on, make one key and save it twice (until then the job only says the key is missing):
+
+1. Make a random key: `openssl rand -hex 32` (or any 32 to 256 letters, digits, _ or -).
+2. Cloudflare: Workers & Pages > ema-tracker > Settings > Variables and Secrets > Add, type **Secret**, name
+   `FORECAST_API_KEY`.
+3. GitHub: this repository > Settings > Secrets and variables > Actions > New repository secret, name
+   `FORECAST_API_KEY`, the same value.
+
+Without the Worker secret the two tuner endpoints answer 404; nothing else changes. The Docker spare keeps the default
+settings.
+
 Code in `core/forecast`; requirements in issue #4; every setting in [docs/SETTINGS_REFERENCE.md](docs/SETTINGS_REFERENCE.md).
 
 **Before a rollback to older code**: turn Forecast off and Auto add on first. Older code does not know those settings

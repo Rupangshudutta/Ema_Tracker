@@ -170,7 +170,7 @@ export class FakeWorld {
 }
 
 export function envFor(overrides: Partial<RuntimeEnv> = {}): RuntimeEnv {
-  return { telegramBotToken: TOKEN, telegramChatId: CHAT, adminUserIds: [CHAT], telegramWebhookSecret: null, healthcheckPingUrl: HEALTH_URL, role: 'active', publicBaseUrl: BASE, ...overrides };
+  return { telegramBotToken: TOKEN, telegramChatId: CHAT, adminUserIds: [CHAT], telegramWebhookSecret: null, healthcheckPingUrl: HEALTH_URL, role: 'active', publicBaseUrl: BASE, forecastApiKey: null, ...overrides };
 }
 
 export function makeEngine(world: FakeWorld, runtime: RuntimeName = 'Cloudflare', env: RuntimeEnv | null = envFor(), db = openSqlite(':memory:'), version = 'test'): Engine {
