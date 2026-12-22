@@ -177,3 +177,18 @@ describe('engine: forecast replies (owner-approved)', () => {
     assert.equal(deep, at, 'no history downloads while off');
   });
 });
+
+describe('engine: Cloudflare replacing the instance', () => {
+  it('logs a replaced instance as a warning, not an error, and keeps real errors as errors', () => {
+    const w = world();
+    const engine = makeEngine(w);
+    const lines: string[] = [];
+    (engine.host as { print?: (line: string) => void }).print = line => lines.push(line);
+    const fault = (err: unknown): void => (engine as unknown as { fault(where: string, e: unknown): void }).fault('wake', err);
+    fault(new Error('Connection closed: this Durable Object instance is no longer active. Reconnect or retry the request.'));
+    fault(new Error('Network connection lost.'));
+    fault(new Error('something else broke'));
+    assert.equal(lines.filter(l => l.startsWith('[Cloudflare] WARN wake: replaced')).length, 2);
+    assert.equal(lines.filter(l => l.startsWith('[Cloudflare] ERROR wake: something else broke')).length, 1);
+  });
+});
