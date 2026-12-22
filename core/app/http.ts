@@ -5,7 +5,7 @@
 //   GET  /api/coins              mini app data (Telegram-signed initData required, admins only)
 //   POST /api/coins              tick timeframes for a coin
 //   GET  /forecast-app(.js)      the Forecast models control panel (mini app)
-//   GET  /api/forecast           control panel data (same Telegram sign-in as /api/coins)
+//   GET  /api/forecast           control panel data (same Telegram sign-in as /api/coins); ?symbol=&timeframe= one model's detail
 //   POST /api/forecast           forecast settings, fixed windows, one model on or off
 //   GET  /open/delta/<SYMBOL>    302 to Delta's app link (links in alerts sent while the old open-in-app page existed)
 //   POST /api/sync/heartbeat     Docker spare checks in (Cloudflare only; key derived from the bot token)
@@ -147,7 +147,15 @@ async function forecastApi(request: Request, engine: Engine): Promise<Response> 
     const st = engine.status();
     return json({ ...engine.forecastPanel(), role: st.role, starting: st.starting });
   };
-  if (request.method === 'GET') return view();
+  if (request.method === 'GET') {
+    const q = new URL(request.url).searchParams;
+    const symbol = q.get('symbol');
+    const tf = q.get('timeframe');
+    if (symbol === null && tf === null) return view();
+    if (!symbol || !/^[A-Z0-9_.-]{1,30}$/.test(symbol) || !tf || !isTimeframe(tf)) return json({ error: 'Bad request' }, 400);
+    const detail = engine.forecastModel(symbol, tf);
+    return detail ? json(detail) : json({ error: 'No such model' }, 404);
+  }
 
   const st = engine.status();
   if (st.role !== 'active') return json({ error: st.starting ? 'The bot is starting: try again in a few seconds.' : 'Cloudflare is on standby (the Docker spare is sending alerts).' }, 409);

@@ -146,6 +146,18 @@ describe('HTTP routes', () => {
     await post({ action: 'model', symbol: 'BTCUSD', timeframe: '15m', on: true });
     assert.deepEqual(engine.settings().forecast.disabled, []);
 
+    // One model's detail view.
+    const get = (q: string, h: Record<string, string> = headers) => handleHttp(new Request(`${BASE}/api/forecast${q}`, { headers: h }), engine);
+    const detail = await get('?symbol=BTCUSD&timeframe=15m');
+    assert.equal(detail.status, 200);
+    const d = (await detail.json()) as { model: { symbol: string }; history: object; replay: object; learned: object; test: object; recentRuns: unknown[]; forecasts: unknown[] };
+    assert.equal(d.model.symbol, 'BTCUSD');
+    for (const k of ['history', 'replay', 'learned', 'test', 'recentRuns', 'forecasts'] as const) assert.ok(d[k] !== undefined, k);
+    assert.equal((await get('?symbol=NOPEUSD&timeframe=15m')).status, 404);
+    assert.equal((await get('?symbol=BTCUSD&timeframe=2h')).status, 400);
+    assert.equal((await get('?symbol=<x>&timeframe=15m')).status, 400);
+    assert.equal((await get('?symbol=BTCUSD&timeframe=15m', { 'x-telegram-init-data': stranger })).status, 403);
+
     // The /settings buttons.
     await engine.handleTelegramUpdate(callback('hc'));
     assert.equal(engine.settings().forecast.hideChoppy, true);

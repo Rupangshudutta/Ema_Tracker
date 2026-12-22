@@ -135,7 +135,7 @@ The per-coin forecast (issue #4, added 2026-12-22). Everything is off until you 
 | `forecast.hideChoppy` | **On**: CONFIRMED and REALTIME alerts in a choppy market are not sent (they are still stored, learned from and counted in the daily report). A REALTIME alert that was sent always gets its CONFIRMED or NOT CONFIRMED result. **Off**: they are sent with a ⚠️ Market: choppy line | Off | On, Off | Telegram menu (Settings > Hide choppy) or the panel | You |
 | `forecast.realtime` | Also reply to REALTIME alerts with a forecast (rougher, the candle is still open; not scored) | Off | On, Off | Forecast models panel | You |
 | `forecast.windowBars` | Candles after a cross for the "next …" part of the forecast, per timeframe. Changing it replays the history with the new window in the background | 1m 30, 3m 20, 5m 24, 15m 16, 30m 16, 1h 24, 4h 18 | 1 to 300 per timeframe | Forecast models panel | You |
-| `forecast.disabled` | Models (coin and timeframe) switched off: no forecast and no new history for them | none | Any watched coin and timeframe | Forecast models panel | You |
+| `forecast.disabled` | Models (coin and timeframe) switched off: no forecast and no new history for them (BTCUSD history still loads when other coins on that timeframe use it as market data) | none | Any watched coin and timeframe | Forecast models panel | You |
 | Choppy rule | A cross is choppy when Choppiness Index (14) > 61.8, or 4+ crosses in the last 50 candles, or ADX (14) < 20 | | Fixed | `core/forecast/config.ts` | Nobody |
 | Run cap | Longest run measured before the opposite cross: 1m 240, 3m 200, 5m 200, 15m 96, 30m 96, 1h 72, 4h 60 candles | | Fixed | `core/forecast/config.ts` | Nobody |
 

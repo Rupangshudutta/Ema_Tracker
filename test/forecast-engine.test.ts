@@ -3,7 +3,9 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { TIMEFRAME_MS } from '../core/config/settings.ts';
-import { FakeWorld, MIN, makeEngine, runUntil } from './fake-world.ts';
+import { envFor, FakeWorld, MIN, makeEngine, runUntil, settle } from './fake-world.ts';
+import { openSqlite } from '../runtimes/docker/sqlite.ts';
+import { utcDay, type SqlUsage } from '../core/store/sql.ts';
 
 const TF = TIMEFRAME_MS['15m'];
 const START = Date.UTC(2026, 9, 20, 3, 0, 0);
@@ -94,6 +96,66 @@ describe('engine: forecast replies (owner-approved)', () => {
       const target = calls.find(c => CONFIRMED.test(String(c.body.text)) && w.telegram.indexOf(c) < w.telegram.indexOf(f));
       assert.ok(target, 'it comes after a CONFIRMED alert');
     }
+  });
+
+  it('runs background steps twice a minute while there is work, never close to the minute run', async () => {
+    const w = world();
+    const at: number[] = []; // when each forecast history request went out (alert start-up loads only ~10 days)
+    const fetchFn = w.fetch;
+    w.fetch = (url, init) => {
+      const u = new URL(String(url));
+      if (u.pathname === '/v2/history/candles' && Number(u.searchParams.get('start')) * 1000 < w.now - 12 * 86_400_000) at.push(w.now);
+      return fetchFn(url, init);
+    };
+    const engine = makeEngine(w);
+    await runUntil(w, engine, START);
+    assert.ok(engine.updateSettings('test', 'test', s => ({ ...s, forecast: { ...s.forecast, enabled: true } })).ok);
+    // Like the Durable Object alarm: each wake-up happens when the engine last asked for one.
+    const from = at.length;
+    while (w.now < START + 10 * MIN) {
+      w.now = Math.max(w.now + 1, w.wakes[w.wakes.length - 1] ?? w.now + MIN);
+      w.heartbeat();
+      await engine.wake();
+      await settle();
+    }
+    at.splice(0, from);
+    assert.ok(at.length >= 15, `history pages in 10 minutes: ${at.length}`);
+    for (const t of at) {
+      const second = (t % MIN) / 1000;
+      assert.ok(second >= 20 && second < 40, `a step started at :${second.toFixed(1)}, too close to the minute run`);
+    }
+  });
+
+  it('pauses forecast work for the rest of the UTC day near the free plan\'s daily limits; alerts keep running', async () => {
+    const w = world();
+    let deep = 0;
+    const fetchFn = w.fetch;
+    w.fetch = (url, init) => {
+      const u = new URL(String(url));
+      if (u.pathname === '/v2/history/candles' && Number(u.searchParams.get('start')) * 1000 < w.now - 12 * 86_400_000) deep++;
+      return fetchFn(url, init);
+    };
+    // Cloudflare's meter, as the Durable Object's driver reports it (Docker has none).
+    const meter: SqlUsage = { day: '', read: 0, written: 0 };
+    const base = openSqlite(':memory:');
+    const db = { ...base, all: base.all.bind(base), run: base.run.bind(base), transaction: base.transaction.bind(base), usage: (now: number) => ({ ...meter, day: utcDay(now) }), restoreUsage: () => undefined };
+    const engine = makeEngine(w, 'Cloudflare', envFor(), db);
+    assert.ok(engine.updateSettings('test', 'test', s => ({ ...s, forecast: { ...s.forecast, enabled: true } })).ok);
+    await runUntil(w, engine, START + 5 * MIN);
+    assert.ok(deep > 0, 'history loads while there is room');
+    assert.equal(engine.forecastPanel().paused, false);
+
+    meter.written = 85_000; // the day's total reaches the forecast's share
+    const at = deep;
+    const alertsBefore = w.sent().filter(t => CONFIRMED.test(t)).length;
+    await runUntil(w, engine, START + 3 * 60 * MIN);
+    assert.equal(deep, at, 'no forecast downloads while paused');
+    const panel = engine.forecastPanel();
+    assert.equal(panel.paused, true);
+    assert.equal(panel.usage?.written, 85_000);
+    assert.ok(w.sent().filter(t => CONFIRMED.test(t)).length > alertsBefore, 'CONFIRMED alerts still go out');
+    assert.equal(w.sent().filter(t => /📈 <b>Forecast<\/b>/.test(t)).length, 0, 'no forecast replies while paused');
+    assert.equal(engine.store.recentLog(50).filter(l => l.kind === 'forecast_paused').length, 1, 'logged once for the day');
   });
 
   it('switching Forecast off stops every download', async () => {

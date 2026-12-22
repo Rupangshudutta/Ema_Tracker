@@ -26,7 +26,8 @@ import { deliver } from './outbox.ts';
 import { applyUniverse, editCoin, qualifies } from './watchlist.ts';
 import { ForecastDb } from '../forecast/db.ts';
 import type { ChopInfo } from '../forecast/render.ts';
-import { chopInfo, ForecastService, modelKey, type ModelStatus } from '../forecast/service.ts';
+import { chopInfo, ForecastService, modelKey, type ModelDetail, type ModelStatus } from '../forecast/service.ts';
+import type { SqlUsage } from '../store/sql.ts';
 
 export type RuntimeName = 'Cloudflare' | 'Docker';
 export type Role = 'active' | 'standby';
@@ -105,6 +106,19 @@ const CONCURRENCY = 6;
 const CALLS_PER_SERIES = 2;
 /** Calls kept back in every run for delivery, the health ping and the feed. */
 const RESERVE_CALLS = 8;
+/** Background forecast steps: at most one per 12 s, never started within 25 s of the minute run (two a minute). */
+const FORECAST_STEP_GAP_MS = 12_000;
+const FORECAST_STEP_SLACK_MS = 25_000;
+/**
+ * Cloudflare's free plan allows 100,000 rows written and 5 million rows read a day for the whole account (reset at
+ * 00:00 UTC), and past either one storage calls can fail, alerts included. Forecast work therefore stops for the
+ * rest of the UTC day once the day's total reaches these marks (the owner's choice on 2026-12-22: as high as is
+ * safe). The 15,000 rows written left over cover a whole day of alerts and wake-ups for 16 coins on 15m and up,
+ * plus the meter's own gap after a restart (up to 5 minutes uncounted).
+ */
+const FORECAST_MAX_ROWS_WRITTEN = 85_000;
+const FORECAST_MAX_ROWS_READ = 4_000_000;
+const USAGE_SAVE_EVERY_MS = 5 * MINUTE_MS;
 const STALE_RETRY_MS = 5_000;
 const STALE_MAX_RETRIES = 6;
 const FEED_FALLBACK_AFTER_MS = 20_000;
@@ -219,6 +233,9 @@ export class Engine {
   /** Forecast work runs in wake-ups of its own, never in the one that handles alerts (free plan: 10 ms of CPU each). */
   private forecastAt: number | null = null;
   private forecastStepAt = 0;
+  private usageSavedAt = 0;
+  /** UTC day on which forecast work was paused for the free plan's daily limits (logged once a day). */
+  private forecastPausedDay: string | null = null;
 
   constructor(store: Store, host: EngineHost, env: RuntimeEnv | null, configProblems: string[]) {
     this.store = store;
@@ -249,6 +266,7 @@ export class Engine {
     this.previousAliveAt = alive > 0 ? alive : null;
     this.store.addStats({ instance_starts: 1 });
     for (const rec of this.store.seriesAll()) this.series.set(seriesKey(rec.symbol, rec.timeframe), rec);
+    this.restoreUsage();
     this.reloadWatch();
     this.print(`engine start: ${this.host.runtime} ${this.host.version}, ${this.watch.length} watch rows, ${this.series.size} series${this.configProblems.length ? `; config problems: ${this.configProblems.join('; ')}` : ''}`);
   }
@@ -369,15 +387,18 @@ export class Engine {
    */
   private async forecastWake(now: number, budget: Budget): Promise<void> {
     const s = this.store.settings();
-    if (this.role !== 'active' || !s.forecast.enabled) {
+    if (this.role !== 'active' || !s.forecast.enabled || this.forecastPaused(now)) {
       this.realtimeForecastJobs = [];
       return;
     }
     const docker = this.host.callBudget === Number.POSITIVE_INFINITY;
     if (await this.makeForecasts(now, docker ? 50 : 1)) await this.deliverNow(budget);
-    else if (now - this.forecastStepAt >= 50_000) {
+    else if (now - this.forecastStepAt >= FORECAST_STEP_GAP_MS) {
       this.forecastStepAt = now;
-      await this.forecastStep(now, budget);
+      // While background work remains, another step follows in its own wake-up, but only when it starts well before
+      // the minute run, so even a slow Delta call cannot delay alerts.
+      const next = now + FORECAST_STEP_GAP_MS;
+      if ((await this.forecastStep(now, budget)) && next < this.nextMinuteAt - FORECAST_STEP_SLACK_MS) this.scheduleForecast(next);
     }
     if (this.realtimeForecastJobs.length || this.forecast.hasWork(now)) this.scheduleForecast(this.now() + 1000);
   }
@@ -412,6 +433,7 @@ export class Engine {
     await this.confirmedCycle(now, budget);
     this.lastMinuteAt = now;
     this.store.setMeta('alive_at', String(now));
+    this.saveUsage(now);
 
     this.pauseEnded(now);
     this.dailyReportIfDue(now);
@@ -419,7 +441,7 @@ export class Engine {
     if (this.host.runtime === 'Docker') await this.syncWithCloudflare(now, budget);
     await this.deliverNow(budget);
     await this.healthPing(now, budget);
-    if (this.role === 'active' && this.store.settings().forecast.enabled) this.scheduleForecast(now + 20_000);
+    if (this.role === 'active' && this.store.settings().forecast.enabled && !this.forecastPaused(now)) this.scheduleForecast(now + 20_000);
     this.housekeeping(now);
   }
 
@@ -1092,7 +1114,7 @@ export class Engine {
     this.rememberChop(key, chop);
     if (!prior) this.print(`${symbol} ${tf}: baseline ${res.state.side ?? 'no side yet'} from ${check.candles.length} candles`);
     // Forecast bookkeeping runs after the alerts are safely stored, in its own transaction: it can never hold them up.
-    if (s.forecast.enabled && this.role === 'active') {
+    if (s.forecast.enabled && this.role === 'active' && !this.forecastPaused(now)) {
       try {
         this.store.transaction(() => this.forecast.recordClose(symbol, tf, check.candles, prior ? closeCrosses : [], margin, chop, now));
         if (prior && closeCrosses.length) this.scheduleForecast(now + 1500);
@@ -1257,17 +1279,19 @@ export class Engine {
     return queued || true;
   }
 
-  /** History download, replay, scoring and model tests, in the calls this minute has left. */
-  private async forecastStep(now: number, budget: Budget): Promise<void> {
+  /** History download, replay, scoring and model tests, in the calls this wake-up has left. True when it did work. */
+  private async forecastStep(now: number, budget: Budget): Promise<boolean> {
     const s = this.store.settings();
-    if (this.role !== 'active' || !s.forecast.enabled || now < this.restBackoffUntil) return;
+    if (this.role !== 'active' || !s.forecast.enabled || now < this.restBackoffUntil) return false;
     const docker = this.host.callBudget === Number.POSITIVE_INFINITY;
     const maxCalls = docker ? FORECAST_DOCKER_CALLS : Math.min(4, Math.max(0, budget.remaining() - RESERVE_CALLS));
     try {
       const r = await this.forecast.step(this.delta(budget), this.watchedTimeframes(), s, now, maxCalls, docker ? 20 : 1);
       if (r.calls) this.count('forecast_calls', r.calls);
+      return r.pages + r.replayed + r.tested + r.labelled > 0;
     } catch (err) {
       this.fault('forecast step', err);
+      return false;
     }
   }
 
@@ -1278,9 +1302,59 @@ export class Engine {
   }
 
   /** For the Forecast models control panel. */
-  forecastPanel(): { settings: UserSettings['forecast']; models: ModelStatus[]; now: number } {
+  forecastPanel(): { settings: UserSettings['forecast']; models: ModelStatus[]; now: number; usage: SqlUsage | null; paused: boolean; limits: { written: number; read: number } } {
     const s = this.store.settings();
-    return { settings: s.forecast, models: this.forecast.status(this.watchedTimeframes(), s, this.now()), now: this.now() };
+    const now = this.now();
+    const paused = this.forecastPaused(now);
+    return {
+      settings: s.forecast,
+      models: this.forecast.status(this.watchedTimeframes(), s, now, !paused),
+      now,
+      usage: this.store.sql.usage?.(now) ?? null,
+      paused,
+      limits: { written: FORECAST_MAX_ROWS_WRITTEN, read: FORECAST_MAX_ROWS_READ }
+    };
+  }
+
+  /**
+   * True once today's rows written or read (all of this account's Durable Object storage, alerts included) reach the
+   * forecast's share of Cloudflare's free daily limits: forecast work then waits for 00:00 UTC, so alerts never run
+   * into the limit. Docker has no such limit.
+   */
+  forecastPaused(now: number): boolean {
+    const u = this.store.sql.usage?.(now);
+    if (!u || (u.written < FORECAST_MAX_ROWS_WRITTEN && u.read < FORECAST_MAX_ROWS_READ)) return false;
+    if (this.forecastPausedDay !== u.day) {
+      this.forecastPausedDay = u.day;
+      this.forecast.dropQueued();
+      this.realtimeForecastJobs = [];
+      this.warn('forecast_paused', `forecast work paused until 00:00 UTC to stay inside the free plan: ${u.written} rows written, ${u.read} rows read today`);
+    }
+    return true;
+  }
+
+  private restoreUsage(): void {
+    const raw = this.store.getMeta('sql_usage');
+    if (!raw || !this.store.sql.restoreUsage) return;
+    try {
+      const u = JSON.parse(raw) as SqlUsage;
+      if (typeof u.day === 'string' && Number.isFinite(u.read) && Number.isFinite(u.written)) this.store.sql.restoreUsage(u);
+    } catch {
+      // an unreadable count starts again from zero
+    }
+  }
+
+  /** The meter lives in memory; its count is kept every few minutes so a restart does not forget the day's use. */
+  private saveUsage(now: number): void {
+    const u = this.store.sql.usage?.(now);
+    if (!u || now - this.usageSavedAt < USAGE_SAVE_EVERY_MS) return;
+    this.usageSavedAt = now;
+    this.store.setMeta('sql_usage', JSON.stringify(u));
+  }
+
+  /** One model's detail view in the control panel; null when there is no such model. */
+  forecastModel(symbol: string, tf: Timeframe): ModelDetail | null {
+    return this.forecast.detail(symbol, tf, this.watchedTimeframes(), this.store.settings(), this.now());
   }
 
   /** Turns one coin-timeframe model on or off (control panel). */

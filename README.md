@@ -83,11 +83,14 @@ with all coins as a fallback while a coin has fewer than 30 past crosses). Each 
 | Auto add | Settings button | Off: only coins you add join the watchlist |
 | Realtime forecasts | Panel | Also reply to REALTIME alerts (rougher; not scored). Off by default |
 | Fixed window | Panel | Candles per timeframe for the window part of the forecast (1 to 300). A change replays the history with the new window |
-| Model on/off | Panel | Switch one coin and timeframe off: no forecasts or new history for it |
+| Model on/off | Panel | Switch one coin and timeframe off: no forecasts or new history for it (BTCUSD history still loads as the other coins' market data) |
 
 **Forecast models panel**: Settings > 🔮 Forecast models opens a mini app (private chat on Cloudflare, admins only)
 listing every model with its history, replay and test progress, the runs it learned from, its confidence, how often
-its live forecasts landed in range, and its on/off switch.
+its live forecasts landed in range, and its on/off switch. Tap a model to open its detail view: the stored history
+(candles, oldest and newest, BTC market data ready), the replay (runs learned per side, still running, choppy, from
+history or live), what its runs actually did (median max run, middle half, window close, how long they lasted, share
+reaching +1%), the walk-forward test per side, its live forecasts next to what happened, and its newest runs.
 
 **Automatic feedback**: every finished run is measured and its forecast scored. The 09:00 report gets one line
 (how many forecasts finished and how many landed in the likely range; about 50% is honest), and the results come
@@ -95,7 +98,18 @@ as a CSV file in a reply to the report. No message is sent per result.
 
 **Free plan**: forecast work never shares a run with alert work. It runs in short wake-ups of its own, one small piece
 each (a page of history, a slice of replay, one model test, one forecast), so a Cloudflare run stays near the free
-plan's 10 ms of CPU. History for a new coin therefore loads over minutes to hours; the panel shows how far it is.
+plan's 10 ms of CPU. While there is background work, two such pieces run each minute (never within 25 s of the
+minute's alert run), history pieces taking turns with replay and test pieces: a model replays and tests as soon as
+its own history (and BTC's on that timeframe) is in, without waiting for other coins' history. History for a new coin
+therefore loads over minutes to hours, and tests take longer; the panel shows how far each one is.
+
+**Daily limits**: Cloudflare's free plan allows 100,000 rows written and 5,000,000 rows read a day for the whole
+account (reset at 00:00 UTC, 05:30 IST); past either one storage calls can fail, alerts included. The Durable Object
+meters every statement (and each alarm) and forecast work pauses for the rest of the UTC day once the day's total
+reaches 85,000 rows written or 4,000,000 read, leaving the rest (a whole day of alerts for 16 coins on 15m and up) for alerts. The first replay of a year of crosses for
+many coins can take more than one day's share; it then carries on the next day. The panel shows today's counts. The
+panel itself reads little: run counts are refreshed every 10 minutes, the list every minute and a model's detail every
+two minutes, only while it is open; while forecast work is paused the run counts are not read again.
 
 Code in `core/forecast`; requirements in issue #4; every setting in [docs/SETTINGS_REFERENCE.md](docs/SETTINGS_REFERENCE.md).
 
