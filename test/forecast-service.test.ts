@@ -185,6 +185,49 @@ describe('forecast job', () => {
   });
 });
 
+describe('background work order', () => {
+  // His panel on Dec 22: a newly listed coin (ANTBUSD 15m) had all its history but stayed at Replay 0% and Test 0%,
+  // because another coin's year of history was still loading and every replay waited for all history to finish.
+  const coin = ohlc(walk(6000, 11));
+  const now = coin[5999]!.start + MIN15;
+  const young = coin.slice(4500); // listed recently: about 15 days of 15m candles
+  const watched = new Map([['NEWUSD', ['15m' as const]], ['OLDUSD', ['15m' as const]]]);
+
+  it('replays and tests a model whose history is in while another coin is still loading', async () => {
+    const { service, db } = setup();
+    const delta = fakeDelta({ NEWUSD: young, OLDUSD: coin, [BTC_SYMBOL]: young });
+    const s = settings();
+    let replayedEarly = false;
+    for (let i = 0; i < 12; i++) {
+      await service.step(delta.client, watched, s, now, 4, 1);
+      const old = db.series('OLDUSD', '15m');
+      const fresh = service.status(watched, s, now).find(m => m.symbol === 'NEWUSD')!;
+      if (old && !old.backfillDone && fresh.replay > 0) replayedEarly = true;
+    }
+    assert.ok(replayedEarly, 'NEWUSD replays while OLDUSD history is still loading');
+    assert.ok(db.series('OLDUSD', '15m')!.backfillDone || db.series('OLDUSD', '15m')!.firstStart! < coin[3000]!.start, 'OLDUSD history still moves on');
+  });
+
+  it('keeps loading BTC for the market feature when the BTC model itself is switched off', async () => {
+    const { service, db } = setup();
+    const delta = fakeDelta({ NEWUSD: young, [BTC_SYMBOL]: young });
+    const both = new Map([['NEWUSD', ['15m' as const]], [BTC_SYMBOL, ['15m' as const]]]);
+    const s = settings({ disabled: ['BTCUSD|15m'] });
+    for (let i = 0; i < 30; i++) await service.step(delta.client, both, s, now, 4, 1);
+    assert.ok(db.series(BTC_SYMBOL, '15m')?.backfillDone, 'BTC history loaded');
+    assert.equal(db.doneEvents(BTC_SYMBOL, '15m', 'up', 0.05).length + db.doneEvents(BTC_SYMBOL, '15m', 'down', 0.05).length, 0, 'the switched-off BTC model learns nothing');
+    assert.ok(db.doneEvents('NEWUSD', '15m', 'up', 0.05).length > 0, 'NEWUSD learns');
+  });
+
+  it('still loads every history in the end', async () => {
+    const { service, db } = setup();
+    const delta = fakeDelta({ NEWUSD: young, OLDUSD: coin, [BTC_SYMBOL]: young });
+    for (let i = 0; i < 60; i++) await service.step(delta.client, watched, settings(), now, 4, 1);
+    assert.ok(db.series('OLDUSD', '15m')!.backfillDone);
+    assert.equal(db.series('OLDUSD', '15m')!.firstStart, coin[0]!.start);
+  });
+});
+
 describe('choppy label and forecast text', () => {
   it('reads a sideways market as choppy and a clean trend as not', () => {
     const flat = ohlc(Array.from({ length: 200 }, (_, i) => 100 + Math.sin(i / 2) * 0.3));

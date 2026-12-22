@@ -3,7 +3,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { TIMEFRAME_MS } from '../core/config/settings.ts';
-import { FakeWorld, MIN, makeEngine, runUntil } from './fake-world.ts';
+import { FakeWorld, MIN, makeEngine, runUntil, settle } from './fake-world.ts';
 
 const TF = TIMEFRAME_MS['15m'];
 const START = Date.UTC(2026, 9, 20, 3, 0, 0);
@@ -93,6 +93,34 @@ describe('engine: forecast replies (owner-approved)', () => {
       assert.ok(reply, 'a forecast is a reply');
       const target = calls.find(c => CONFIRMED.test(String(c.body.text)) && w.telegram.indexOf(c) < w.telegram.indexOf(f));
       assert.ok(target, 'it comes after a CONFIRMED alert');
+    }
+  });
+
+  it('runs background steps twice a minute while there is work, never close to the minute run', async () => {
+    const w = world();
+    const at: number[] = []; // when each forecast history request went out (alert start-up loads only ~10 days)
+    const fetchFn = w.fetch;
+    w.fetch = (url, init) => {
+      const u = new URL(String(url));
+      if (u.pathname === '/v2/history/candles' && Number(u.searchParams.get('start')) * 1000 < w.now - 12 * 86_400_000) at.push(w.now);
+      return fetchFn(url, init);
+    };
+    const engine = makeEngine(w);
+    await runUntil(w, engine, START);
+    assert.ok(engine.updateSettings('test', 'test', s => ({ ...s, forecast: { ...s.forecast, enabled: true } })).ok);
+    // Like the Durable Object alarm: each wake-up happens when the engine last asked for one.
+    const from = at.length;
+    while (w.now < START + 10 * MIN) {
+      w.now = Math.max(w.now + 1, w.wakes[w.wakes.length - 1] ?? w.now + MIN);
+      w.heartbeat();
+      await engine.wake();
+      await settle();
+    }
+    at.splice(0, from);
+    assert.ok(at.length >= 15, `history pages in 10 minutes: ${at.length}`);
+    for (const t of at) {
+      const second = (t % MIN) / 1000;
+      assert.ok(second >= 20 && second < 40, `a step started at :${second.toFixed(1)}, too close to the minute run`);
     }
   });
 

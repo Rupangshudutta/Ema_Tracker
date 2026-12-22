@@ -138,6 +138,8 @@ export class ForecastService {
   private readonly print: (line: string) => void;
   /** Rotates the heavy work between series so each gets its turn. */
   private cursor = 0;
+  /** Alternates history pieces with model pieces (replay, test). */
+  private turn = 0;
   /** Candle closes waiting to be stored, and crosses waiting for their features (one per run, after the alerts). */
   private closes: { symbol: string; tf: Timeframe; candles: Candle[]; crosses: readonly CloseCross[]; marginPct: number; chop: ChopInfo | null }[] = [];
   private pending: { symbol: string; tf: Timeframe; cross: CloseCross; marginPct: number; chop: ChopInfo | null }[] = [];
@@ -373,11 +375,13 @@ export class ForecastService {
     const tfs = new Set<Timeframe>();
     for (const [symbol, list] of watched) {
       for (const tf of list) {
-        tfs.add(tf);
-        if (!s.forecast.disabled.includes(modelKey(symbol, tf))) wanted.push({ symbol, tf });
+        if (s.forecast.disabled.includes(modelKey(symbol, tf))) continue;
+        wanted.push({ symbol, tf });
+        if (symbol !== BTC_SYMBOL) tfs.add(tf);
       }
     }
-    for (const tf of tfs) if (!watched.get(BTC_SYMBOL)?.includes(tf)) wanted.push({ symbol: BTC_SYMBOL, tf });
+    // BTC's history is kept for the coins' market feature even when its own model is switched off.
+    for (const tf of tfs) if (!wanted.some(w => w.symbol === BTC_SYMBOL && w.tf === tf)) wanted.push({ symbol: BTC_SYMBOL, tf });
     const known = new Map(this.db.allSeries().map(r => [modelKey(r.symbol, r.timeframe), r]));
     const rows: SeriesRow[] = [];
     for (const w of wanted) {
@@ -413,41 +417,56 @@ export class ForecastService {
       await this.topUp(client, r, now);
     }
 
-    for (let u = 0; u < units; u++) {
-      // 1. History: BTC first (the market feature), then each model.
+    // History is loaded BTC first (the market feature of every model on that timeframe).
+    const btcReady = (tf: Timeframe): boolean => rows.find(r => r.symbol === BTC_SYMBOL && r.timeframe === tf)?.backfillDone ?? true;
+    const history = async (): Promise<boolean> => {
       const back = [...rows].sort((a, b) => Number(b.symbol === BTC_SYMBOL) - Number(a.symbol === BTC_SYMBOL)).find(r => !r.backfillDone);
-      if (back && report.calls < maxCalls) {
-        report.calls++;
-        if (await this.backfillPage(client, back, now)) report.pages++;
-        continue;
-      }
-      // 2. Replay old crosses into events, then 3. test the models, taking the series in turn.
-      // BTC is a model too when you watch it; otherwise its rows only feed the market feature.
-      const models = rows.filter(r => r.backfillDone && (r.symbol !== BTC_SYMBOL || (watched.get(BTC_SYMBOL)?.includes(r.timeframe) ?? false)));
-      let worked = false;
-      for (let n = 0; n < models.length && !worked; n++) {
-        if (this.replaySlice(models[(this.cursor + n) % models.length]!, s, now)) {
-          report.replayed++;
-          worked = true;
-        }
-      }
-      // A test under way is finished before another starts (its lists stay in memory only while it runs).
-      const inProgress = (r: SeriesRow): boolean => {
-        const ev = parseEval(r.evalJson);
-        return ev !== null && !(ev.up?.result && ev.down?.result);
-      };
-      const order = [...models.filter(inProgress), ...models.map((_, n) => models[(this.cursor + n) % models.length]!)];
-      for (let n = 0; n < order.length && !worked; n++) {
-        const t = this.evalSlice(order[n]!, margin, now);
-        if (t > 0) {
-          report.tested += t;
-          worked = true;
-        }
-      }
-      this.cursor++;
-      if (!worked) break;
+      if (!back || report.calls >= maxCalls) return false;
+      report.calls++;
+      if (await this.backfillPage(client, back, now)) report.pages++;
+      return true;
+    };
+    for (let u = 0; u < units; u++) {
+      // History pieces and model pieces (replay, then test) take turns, so a model whose history is in is not held up
+      // by other coins' history (a year of 15m candles takes a while to load), and no history waits for tests.
+      const historyTurn = this.turn++ % 2 === 0;
+      if (historyTurn && (await history())) continue;
+      if (this.modelWork(rows, watched, btcReady, margin, s, now, report)) continue;
+      if (!historyTurn && (await history())) continue;
+      break;
     }
     return report;
+  }
+
+  /** One piece of model work: a replay slice, else a slice of a model test. False when there was none to do. */
+  private modelWork(rows: readonly SeriesRow[], watched: ReadonlyMap<string, readonly Timeframe[]>, btcReady: (tf: Timeframe) => boolean, margin: number, s: UserSettings, now: number, report: StepReport): boolean {
+    // Replay old crosses into events, then test the models, taking the series in turn. A model waits for BTC's
+    // history on its timeframe (its market feature). BTC is a model too when you watch it; otherwise its rows only
+    // feed the market feature.
+    const isModel = (r: SeriesRow): boolean => r.symbol !== BTC_SYMBOL || ((watched.get(BTC_SYMBOL)?.includes(r.timeframe) ?? false) && !s.forecast.disabled.includes(modelKey(BTC_SYMBOL, r.timeframe)));
+    const models = rows.filter(r => r.backfillDone && btcReady(r.timeframe) && isModel(r));
+    let worked = false;
+    for (let n = 0; n < models.length && !worked; n++) {
+      if (this.replaySlice(models[(this.cursor + n) % models.length]!, s, now)) {
+        report.replayed++;
+        worked = true;
+      }
+    }
+    // A test under way is finished before another starts (its lists stay in memory only while it runs).
+    const inProgress = (r: SeriesRow): boolean => {
+      const ev = parseEval(r.evalJson);
+      return ev !== null && !(ev.up?.result && ev.down?.result);
+    };
+    const order = [...models.filter(inProgress), ...models.map((_, n) => models[(this.cursor + n) % models.length]!)];
+    for (let n = 0; n < order.length && !worked; n++) {
+      const t = this.evalSlice(order[n]!, margin, now);
+      if (t > 0) {
+        report.tested += t;
+        worked = true;
+      }
+    }
+    this.cursor++;
+    return worked;
   }
 
   /** Daily: candle history of coins gone for 180 days is deleted, and history older than the depth is trimmed. */

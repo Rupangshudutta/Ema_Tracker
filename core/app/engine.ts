@@ -105,6 +105,9 @@ const CONCURRENCY = 6;
 const CALLS_PER_SERIES = 2;
 /** Calls kept back in every run for delivery, the health ping and the feed. */
 const RESERVE_CALLS = 8;
+/** Background forecast steps: at most one per 12 s, never started within 25 s of the minute run (two a minute). */
+const FORECAST_STEP_GAP_MS = 12_000;
+const FORECAST_STEP_SLACK_MS = 25_000;
 const STALE_RETRY_MS = 5_000;
 const STALE_MAX_RETRIES = 6;
 const FEED_FALLBACK_AFTER_MS = 20_000;
@@ -373,9 +376,12 @@ export class Engine {
     }
     const docker = this.host.callBudget === Number.POSITIVE_INFINITY;
     if (await this.makeForecasts(now, docker ? 50 : 1)) await this.deliverNow(budget);
-    else if (now - this.forecastStepAt >= 50_000) {
+    else if (now - this.forecastStepAt >= FORECAST_STEP_GAP_MS) {
       this.forecastStepAt = now;
-      await this.forecastStep(now, budget);
+      // While background work remains, another step follows in its own wake-up, but only when it starts well before
+      // the minute run, so even a slow Delta call cannot delay alerts.
+      const next = now + FORECAST_STEP_GAP_MS;
+      if ((await this.forecastStep(now, budget)) && next < this.nextMinuteAt - FORECAST_STEP_SLACK_MS) this.scheduleForecast(next);
     }
     if (this.realtimeForecastJobs.length || this.forecast.hasWork(now)) this.scheduleForecast(this.now() + 1000);
   }
@@ -1255,17 +1261,19 @@ export class Engine {
     return queued || true;
   }
 
-  /** History download, replay, scoring and model tests, in the calls this minute has left. */
-  private async forecastStep(now: number, budget: Budget): Promise<void> {
+  /** History download, replay, scoring and model tests, in the calls this wake-up has left. True when it did work. */
+  private async forecastStep(now: number, budget: Budget): Promise<boolean> {
     const s = this.store.settings();
-    if (this.role !== 'active' || !s.forecast.enabled || now < this.restBackoffUntil) return;
+    if (this.role !== 'active' || !s.forecast.enabled || now < this.restBackoffUntil) return false;
     const docker = this.host.callBudget === Number.POSITIVE_INFINITY;
     const maxCalls = docker ? FORECAST_DOCKER_CALLS : Math.min(4, Math.max(0, budget.remaining() - RESERVE_CALLS));
     try {
       const r = await this.forecast.step(this.delta(budget), this.watchedTimeframes(), s, now, maxCalls, docker ? 20 : 1);
       if (r.calls) this.count('forecast_calls', r.calls);
+      return r.pages + r.replayed + r.tested + r.labelled > 0;
     } catch (err) {
       this.fault('forecast step', err);
+      return false;
     }
   }
 
