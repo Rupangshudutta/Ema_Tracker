@@ -1,0 +1,297 @@
+// The forecast job end to end on a synthetic coin (history download, replay, labels, scores, the daily file), the
+// new settings, the outbox replies and the choppy label. Alerts themselves are covered by the older test files,
+// which run unchanged with the forecast settings at their defaults.
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { deliver, type Sender } from '../core/app/outbox.ts';
+import { alertLine, renderAlert, renderDailyReport, type AlertPayload, type MessagePayload } from '../core/app/messages.ts';
+import { DEFAULT_USER_SETTINGS, storedSettings, validateUserSettings, type UserSettings } from '../core/config/settings.ts';
+import type { Candle } from '../core/domain/candles.ts';
+import type { DeltaClient } from '../core/exchange/delta.ts';
+import { ForecastDb } from '../core/forecast/db.ts';
+import { replayCrosses } from '../core/forecast/events.ts';
+import { csvField, renderForecast } from '../core/forecast/render.ts';
+import { BTC_SYMBOL, chopInfo, ForecastService } from '../core/forecast/service.ts';
+import type { TelegramResult } from '../core/notify/telegram.ts';
+import { Store } from '../core/store/store.ts';
+import { openSqlite } from '../runtimes/docker/sqlite.ts';
+
+const PAIR = { fast: 9, slow: 15 };
+const MIN15 = 15 * 60_000;
+const DAY = 86_400_000;
+const T0 = Date.UTC(2026, 0, 1);
+
+function walk(n: number, seed: number): number[] {
+  let s = seed;
+  const rnd = (): number => (s = (s * 16807) % 2147483647) / 2147483647 - 0.5;
+  const out = [100];
+  for (let i = 1; i < n; i++) out.push(out[i - 1]! * (1 + (Math.sin(i / 90) * 0.04 + rnd() * 0.8) / 100));
+  return out;
+}
+
+function ohlc(closes: readonly number[]): Candle[] {
+  return closes.map((close, i) => {
+    const open = i ? closes[i - 1]! : close;
+    const pad = close * 0.002;
+    return { start: T0 + i * MIN15, open, high: Math.max(open, close) + pad, low: Math.min(open, close) - pad, close, volume: 100 + (i % 7) };
+  });
+}
+
+/** A stand-in for Delta's candle endpoint over fixed series (only what the forecast job calls). */
+function fakeDelta(series: Record<string, Candle[]>): { client: DeltaClient; calls: number } {
+  const box = { client: null as unknown as DeltaClient, calls: 0 };
+  box.client = {
+    candles: async (symbol: string, _tf: string, count: number, nowMs: number) => {
+      box.calls++;
+      const from = nowMs - (count + 2) * MIN15;
+      const value = (series[symbol] ?? []).filter(c => c.start >= from && c.start <= nowMs);
+      return { ok: true, value, serverNow: nowMs, serverClock: false };
+    }
+  } as unknown as DeltaClient;
+  return box;
+}
+
+const settings = (patch: Partial<UserSettings['forecast']> = {}): UserSettings => ({ ...structuredClone(DEFAULT_USER_SETTINGS), forecast: { ...DEFAULT_USER_SETTINGS.forecast, enabled: true, ...patch } });
+
+function setup(): { store: Store; service: ForecastService; db: ForecastDb } {
+  const store = new Store(openSqlite(':memory:'));
+  store.migrate();
+  const db = new ForecastDb(store.sql);
+  return { store, db, service: new ForecastService(db, PAIR) };
+}
+
+describe('forecast settings', () => {
+  it('are off by default and not written to storage while at their defaults (older code can still read the row)', () => {
+    const s = structuredClone(DEFAULT_USER_SETTINGS);
+    assert.equal(s.forecast.enabled, false);
+    assert.equal(s.coins.autoAdd, true);
+    const stored = storedSettings(s) as { forecast?: unknown; coins: Record<string, unknown> };
+    assert.equal(stored.forecast, undefined);
+    assert.equal(stored.coins.autoAdd, undefined);
+  });
+
+  it('validate windows, model keys and the toggles', () => {
+    const ok = validateUserSettings({ ...storedSettings(DEFAULT_USER_SETTINGS), coins: { autoAdd: false }, forecast: { enabled: true, windowBars: { '15m': 20 }, disabled: ['ETHUSD|1h', 'ETHUSD|1h'] } });
+    assert.ok(ok.ok);
+    if (ok.ok) {
+      assert.equal(ok.value.coins.autoAdd, false);
+      assert.deepEqual(ok.value.forecast.windowBars, { '15m': 20 });
+      assert.deepEqual(ok.value.forecast.disabled, ['ETHUSD|1h']);
+    }
+    for (const bad of [{ windowBars: { '15m': 0 } }, { windowBars: { '15m': 301 } }, { windowBars: { '2h': 10 } }, { disabled: ['ETHUSD'] }, { hideChoppy: 'yes' }]) {
+      assert.equal(validateUserSettings({ forecast: bad }).ok, false, JSON.stringify(bad));
+    }
+  });
+});
+
+describe('forecast job', () => {
+  const coin = ohlc(walk(4200, 11));
+  const btc = ohlc(walk(4200, 5));
+  const end = coin[3999]!.start + MIN15; // "now": candle 3999 has just closed
+
+  it('loads history, replays crosses, measures runs and tests the model, then forecasts a new cross', async () => {
+    const { service, db } = setup();
+    const delta = fakeDelta({ SYNUSD: coin.slice(0, 4000), [BTC_SYMBOL]: btc.slice(0, 4000) });
+    const watched = new Map([['SYNUSD', ['15m' as const]]]);
+    const s = settings();
+    for (let i = 0; i < 40; i++) await service.step(delta.client, watched, s, end, 10, 5);
+    const row = db.series('SYNUSD', '15m')!;
+    assert.ok(row.backfillDone, 'history loaded');
+    assert.equal(row.firstStart, coin[0]!.start, 'down to the oldest candle Delta has');
+    assert.ok(db.series(BTC_SYMBOL, '15m')?.backfillDone, 'BTC loaded for the market feature');
+    const done = db.doneEvents('SYNUSD', '15m', 'up', 0.05).length + db.doneEvents('SYNUSD', '15m', 'down', 0.05).length;
+    assert.ok(done > 40, `replayed runs ${done}`);
+    const status = service.status(watched, s, end)[0]!;
+    assert.equal(status.history, 1);
+    assert.ok(status.replay > 0.99, `replay ${status.replay}`);
+    assert.ok(status.confidence.up !== null || status.confidence.down !== null, 'a test finished');
+    const calls = delta.calls;
+    await service.step(delta.client, watched, s, end, 10, 5);
+    assert.equal(delta.calls, calls, 'no more downloads once history is in');
+
+    // A live cross after "now": the candles up to it arrive at the close, the forecast is made after the alert.
+    const crosses = replayCrosses(coin, PAIR, 0.05).filter(c => c.index > 4000 && c.index < 4100);
+    const c = crosses[0]!;
+    const closeAt = coin[c.index]!.start + MIN15;
+    service.recordClose('SYNUSD', '15m', coin.slice(c.index - 149, c.index + 1), [{ candleStart: c.candleStart, direction: c.direction, close: c.close, hidden: false }], 0.05, null, closeAt);
+    const notes = service.makeForecasts(s, closeAt);
+    assert.equal(notes.length, 1);
+    assert.match(notes[0]!.html, /Forecast/);
+    assert.match(notes[0]!.html, /Confidence/);
+    assert.equal(service.makeForecasts(s, closeAt).length, 0, 'one forecast per cross');
+
+    // Later the run finishes: it is measured and the forecast scored; the daily file lists it. Runs of a long
+    // timeframe that are not finished yet do not hold it up.
+    for (let k = 0; k < 10; k++) {
+      db.insertEvent({ ...db.doneEvents('SYNUSD', '15m', 'up', 0.05)[k]!, id: `LONG|4h|${k}|up`, symbol: 'LONGUSD', timeframe: '4h', labels: null, marginPct: 0.05, source: 'live', hidden: false, choppy: false, status: 'open', readyAt: coin[4199]!.start + 30 * DAY }, end);
+    }
+    const later = coin[4199]!.start + MIN15;
+    db.putCandles('SYNUSD', '15m', coin.slice(c.index, 4200), later);
+    await service.step(delta.client, watched, s, later, 0, 0);
+    const file = service.dailyCsv(closeAt, later + 1, 'Asia/Kolkata');
+    assert.equal(file.rows, 1);
+    assert.match(file.summary, /1 checked/);
+    const lines = file.csv.trim().split('\r\n');
+    assert.equal(lines.length, 2);
+    assert.match(lines[0]!, /^alert_candle,symbol,timeframe,side/);
+    assert.match(lines[1]!, /SYNUSD,15m,(bullish|bearish),confirmed/);
+  });
+
+  it('does nothing while Forecast is off', async () => {
+    const { service, db } = setup();
+    const delta = fakeDelta({ SYNUSD: coin });
+    await service.step(delta.client, new Map([['SYNUSD', ['15m' as const]]]), settings({ enabled: false }), end, 10, 5);
+    assert.equal(delta.calls, 0);
+    assert.equal(db.allSeries().length, 0);
+    assert.deepEqual(service.makeForecasts(settings({ enabled: false }), end), []);
+  });
+
+  it('a model switched off gets no forecast, and a hidden alert gets a stored forecast but no note', async () => {
+    const { service } = setup();
+    const delta = fakeDelta({ SYNUSD: coin.slice(0, 4000) });
+    const watched = new Map([['SYNUSD', ['15m' as const]]]);
+    for (let i = 0; i < 40; i++) await service.step(delta.client, watched, settings(), end, 10, 5);
+    const [a, b] = replayCrosses(coin, PAIR, 0.05).filter(c => c.index > 4000 && c.index < 4190);
+    const record = (c: typeof a, hidden: boolean): number => {
+      const at = coin[c!.index]!.start + MIN15;
+      service.recordClose('SYNUSD', '15m', coin.slice(c!.index - 149, c!.index + 1), [{ candleStart: c!.candleStart, direction: c!.direction, close: c!.close, hidden }], 0.05, null, at);
+      return at;
+    };
+    const at1 = record(a, false);
+    assert.deepEqual(service.makeForecasts(settings({ disabled: ['SYNUSD|15m'] }), at1), []);
+    const at2 = record(b, true);
+    const notes = service.makeForecasts(settings(), at2);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0]!.hidden, true, 'the engine sends no note for a hidden alert');
+  });
+
+  it('a coin watched again after a break loads only the missing gap and keeps its old history', async () => {
+    const { service, db } = setup();
+    const watched = new Map([['SYNUSD', ['15m' as const]]]);
+    const first = fakeDelta({ SYNUSD: coin.slice(0, 2000) });
+    const firstNow = coin[1999]!.start + MIN15;
+    for (let i = 0; i < 10; i++) await service.step(first.client, watched, settings(), firstNow, 10, 1);
+    assert.ok(db.series('SYNUSD', '15m')!.backfillDone);
+    // Re-added much later: the next close arrives with only recent candles.
+    const back = fakeDelta({ SYNUSD: coin.slice(0, 4000) });
+    service.recordClose('SYNUSD', '15m', coin.slice(3850, 4000), [], 0.05, null, end);
+    service.makeForecasts(settings(), end); // the close is stored in the forecast's own run
+    assert.equal(db.series('SYNUSD', '15m')!.backfillDone, false);
+    for (let i = 0; i < 10; i++) await service.step(back.client, watched, settings(), end, 10, 1);
+    const row = db.series('SYNUSD', '15m')!;
+    assert.ok(row.backfillDone);
+    assert.equal(row.firstStart, coin[0]!.start, 'the old history counts again');
+    assert.equal(db.candles('SYNUSD', '15m', coin[0]!.start, coin[3999]!.start).length, 4000, 'no gap left');
+  });
+});
+
+describe('choppy label and forecast text', () => {
+  it('reads a sideways market as choppy and a clean trend as not', () => {
+    const flat = ohlc(Array.from({ length: 200 }, (_, i) => 100 + Math.sin(i / 2) * 0.3));
+    const trend = ohlc(Array.from({ length: 200 }, (_, i) => 100 * 1.003 ** i));
+    assert.equal(chopInfo(flat, PAIR, 0.05)?.choppy, true);
+    assert.equal(chopInfo(trend, PAIR, 0.05)?.choppy, false);
+    assert.equal(chopInfo(trend.slice(0, 30), PAIR, 0.05), null, 'too few candles: no label');
+  });
+
+  it('adds the choppy line only to choppy alerts; others read exactly as before', () => {
+    const base: AlertPayload = { type: 'confirmed', symbol: 'BTCUSD', timeframe: '15m', direction: 'up', candleStart: T0, close: 101.5, spreadPct: 0.081, marginPct: 0.05, realtimeAt: null, realtimeCancelled: false, ctx: null };
+    const plain = renderAlert('abc', base, { timeZone: 'Asia/Kolkata', lateMs: 0 });
+    assert.doesNotMatch(plain, /choppy|Market:/);
+    const chop = renderAlert('abc', { ...base, chop: { choppy: true, chop: 66, adx: 14, crosses50: 5 } }, { timeZone: 'Asia/Kolkata', lateMs: 0 });
+    assert.match(chop, /⚠️ Market: choppy \(chop 66, ADX 14, 5 crosses in 50 bars\)/);
+    assert.equal(chop.replace(/\n⚠️ Market: choppy[^\n]*/, ''), plain);
+    assert.match(alertLine({ ...base, chop: { choppy: true, chop: 66, adx: 14, crosses50: 5 } }), /⚠️ choppy$/);
+  });
+
+  it('writes the forecast in the cross direction and quotes CSV fields', () => {
+    const f = { maxRun: { p25: 0.4, p50: 0.9, p75: 1.6 }, windowMax: { p25: 0.2, p50: 0.5, p75: 0.9 }, windowClose: { p25: -0.2, p50: 0.1, p75: 0.4 }, runBars: { p25: 6, p50: 14, p75: 30 }, barsToPeak: 9, dipFirst: 0.3, reach1: 0.45, reach2: 0.2, ownEvents: 120, ownShare: 0.55, neighbours: 25 };
+    const down = renderForecast({ symbol: 'ETHUSD', timeframe: '15m', direction: 'down', kind: 'confirmed', entry: 2500, forecast: f, windowBars: 16, capBars: 96, confidence: 'medium', chop: null });
+    assert.match(down, /likely low −0\.90% \(range −0\.40% to −1\.60%\)/);
+    assert.match(down, /Next 4 h: likely best −0\.50% · likely close −0\.10%/);
+    assert.match(down, /Confidence: Medium · 25 similar of 120 ETHUSD crosses, 45% from all coins/);
+    assert.equal(csvField('a,b'), '"a,b"');
+    assert.equal(csvField('say "hi"'), '"say ""hi"""');
+    assert.equal(csvField(Number.NaN), '');
+    assert.equal(csvField('=HYPERLINK("x")'), `"'=HYPERLINK(""x"")"`, 'a formula is never run by a spreadsheet');
+    assert.equal(csvField(-0.5), '-0.5', 'numbers stay numbers');
+  });
+
+  it('the daily report gets the forecast line only when there is one', () => {
+    const st = { runtime: 'Cloudflare', version: '1', role: 'active', feed: { wanted: 0 }, coins: { active: 1, paused: 0, removed: 0 }, settings: DEFAULT_USER_SETTINGS, problems: [] } as unknown as Parameters<typeof renderDailyReport>[0];
+    const without = renderDailyReport(st, {}, DAY, T0);
+    assert.doesNotMatch(without, /Forecast/);
+    assert.match(renderDailyReport(st, {}, DAY, T0, '🔮 Forecasts: 3 checked'), /🔮 Forecasts: 3 checked/);
+  });
+});
+
+describe('outbox replies', () => {
+  class Recorder implements Sender {
+    sent: { html: string; replyTo?: number; file?: string }[] = [];
+    private id = 500;
+    async sendMessage(_chat: string, html: string, options: { replyTo?: number } = {}): Promise<TelegramResult> {
+      this.sent.push({ html, ...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}) });
+      return { ok: true, messageId: this.id++ };
+    }
+    async sendDocument(_chat: string, filename: string, _content: string, options: { caption?: string; replyTo?: number } = {}): Promise<TelegramResult> {
+      this.sent.push({ html: options.caption ?? '', file: filename, ...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}) });
+      return { ok: true, messageId: this.id++ };
+    }
+  }
+  const NOW = Date.UTC(2026, 9, 19, 10, 15, 3);
+  const alert: AlertPayload = { type: 'confirmed', symbol: 'BTCUSD', timeframe: '15m', direction: 'up', candleStart: NOW - 3000 - MIN15, close: 1, spreadPct: 0.1, marginPct: 0.05, realtimeAt: null, realtimeCancelled: false, ctx: null };
+  const put = (store: Store, id: string, p: MessagePayload, status: 'pending' | 'suppressed' = 'pending'): void => {
+    store.enqueue({ id, kind: p.type === 'note' ? 'note' : 'alert', payload: JSON.stringify(p), eventAt: NOW - 3000, status }, NOW - 3000);
+  };
+  const run = (store: Store, sender: Sender, now = NOW) => deliver({ store, sender, chatId: '1', now, timeZone: 'Asia/Kolkata', maxSends: 40 });
+
+  it('sends a forecast as a reply to its alert, after the alert', async () => {
+    const store = new Store(openSqlite(':memory:'));
+    store.migrate();
+    const r = new Recorder();
+    put(store, 'a1', alert);
+    put(store, 'note:forecast:a1', { type: 'note', html: 'forecast', replyTo: 'a1' });
+    await run(store, r);
+    assert.equal(r.sent.length, 2);
+    assert.match(r.sent[0]!.html, /CONFIRMED/);
+    assert.deepEqual(r.sent[1], { html: 'forecast', replyTo: 500 });
+  });
+
+  it('waits while its alert is still pending, and is dropped when the alert was held back', async () => {
+    const store = new Store(openSqlite(':memory:'));
+    store.migrate();
+    const r = new Recorder();
+    put(store, 'a1', alert);
+    store.retryLater(['a1'], NOW + 60_000, 'test: not due yet');
+    put(store, 'note:forecast:a1', { type: 'note', html: 'forecast', replyTo: 'a1' });
+    await run(store, r);
+    assert.equal(r.sent.length, 0, 'the forecast does not go before its alert');
+    put(store, 'a2', { ...alert, symbol: 'ETHUSD' }, 'suppressed');
+    put(store, 'note:forecast:a2', { type: 'note', html: 'forecast 2', replyTo: 'a2' });
+    await run(store, r, NOW + 61_000);
+    assert.equal(r.sent.length, 2);
+    assert.match(r.sent[0]!.html, /CONFIRMED/);
+    assert.deepEqual(r.sent[1], { html: 'forecast', replyTo: 500 });
+    assert.equal(store.messageRef('note:forecast:a2')?.status, 'suppressed');
+  });
+
+  it('drops a reply whose message was never queued', async () => {
+    const store = new Store(openSqlite(':memory:'));
+    store.migrate();
+    const r = new Recorder();
+    put(store, 'note:forecast:gone', { type: 'note', html: 'forecast', replyTo: 'gone' });
+    await run(store, r);
+    assert.equal(r.sent.length, 0);
+    assert.equal(store.messageRef('note:forecast:gone')?.status, 'suppressed');
+  });
+
+  it('sends the daily file as a document replying to the report', async () => {
+    const store = new Store(openSqlite(':memory:'));
+    store.migrate();
+    const r = new Recorder();
+    put(store, 'note:daily:2026-10-19', { type: 'note', html: 'report' });
+    put(store, 'note:daily-forecasts:2026-10-19', { type: 'note', html: 'file', replyTo: 'note:daily:2026-10-19', document: { filename: 'forecasts.csv', content: 'a,b\r\n', mimeType: 'text/csv' } });
+    await run(store, r);
+    assert.deepEqual(r.sent, [{ html: 'report' }, { html: 'file', file: 'forecasts.csv', replyTo: 500 }]);
+  });
+});

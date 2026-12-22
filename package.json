@@ -12,14 +12,15 @@
     "cf:deploy": "wrangler deploy",
     "fixtures:delta": "node scripts/record-delta-fixtures.ts",
     "top": "node scripts/top-lists.ts",
-    "crosses": "node scripts/recent-crosses.ts"
+    "crosses": "node scripts/recent-crosses.ts",
+    "forecast:measure": "node scripts/forecast-measure.ts"
   },
   "author": "Nana",
   "license": "ISC",
   "devDependencies": {
     "@types/node": "24.19.2",
     "typescript": "5.9.3",
-    "wrangler": "4.151.1"
+    "wrangler": "4.177.0"
   },
   "engines": {
     "node": ">=24"

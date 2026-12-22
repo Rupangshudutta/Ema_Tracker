@@ -5,6 +5,7 @@ import type { Direction } from '../domain/signal.ts';
 import { escapeHtml } from '../notify/telegram.ts';
 import type { EngineStatus } from './engine.ts';
 import { deltaAppUrl, tradingViewUrl } from './links.ts';
+import { chopLine, type ChopInfo } from '../forecast/render.ts';
 
 /** Ticker numbers shown with an alert; taken from the cached ticker so they never delay or block the alert (I5, I9). */
 export interface TickerContext {
@@ -21,12 +22,23 @@ interface AlertBase {
 }
 
 export type AlertPayload =
-  | (AlertBase & { type: 'confirmed'; close: number; spreadPct: number; marginPct: number; realtimeAt: number | null; realtimeCancelled: boolean; ctx: TickerContext | null })
-  | (AlertBase & { type: 'realtime'; price: number; spreadPct: number; marginPct: number; ctx: TickerContext | null })
+  | (AlertBase & { type: 'confirmed'; close: number; spreadPct: number; marginPct: number; realtimeAt: number | null; realtimeCancelled: boolean; ctx: TickerContext | null; chop?: ChopInfo })
+  | (AlertBase & { type: 'realtime'; price: number; spreadPct: number; marginPct: number; ctx: TickerContext | null; chop?: ChopInfo })
   | (AlertBase & { type: 'realtime-cancel'; price: number; spreadPct: number })
   | (AlertBase & { type: 'not-confirmed'; spreadPct: number; marginPct: number });
 
-export type MessagePayload = AlertPayload | { type: 'note'; html: string };
+/**
+ * A note. `replyTo` = outbox ID of the message it answers (a forecast answers its alert, the CSV answers the daily
+ * report); `document` = a file sent with the note as its caption.
+ */
+export interface NotePayload {
+  type: 'note';
+  html: string;
+  replyTo?: string;
+  document?: { filename: string; content: string; mimeType?: string };
+}
+
+export type MessagePayload = AlertPayload | NotePayload;
 
 export interface RenderOptions {
   timeZone: string;
@@ -133,6 +145,7 @@ export function renderAlert(id: string, p: AlertPayload, o: RenderOptions): stri
         `EMA 9 closed ${sideWord(p.direction)} EMA 15: gap ${fmtPct(p.spreadPct, 3)} (margin ${p.marginPct.toFixed(2)}%)`,
         contextLine(`Close ${fmtPrice(p.close)}`, p.ctx, p)
       );
+      if (p.chop) lines.push(chopLine(p.chop));
       if (p.realtimeAt !== null && p.realtimeCancelled) lines.push('↩️ The realtime alert was cancelled before the close, but the close confirmed the cross.');
       else if (p.realtimeAt !== null) lines.push(`⚡ The realtime alert came ${fmtDuration(closeAt(p) - p.realtimeAt)} before the close.`);
       lines.push(`Candle ${fmtTime(p.candleStart, o.timeZone)}–${fmtTime(closeAt(p), o.timeZone)} ${tz} · <code>${id}</code>`);
@@ -144,6 +157,7 @@ export function renderAlert(id: string, p: AlertPayload, o: RenderOptions): stri
         `${dirIcon(p.direction)} ${coin(p)} ${dirWord(p.direction)} cross`,
         `On the live price EMA 9 is ${sideWord(p.direction)} EMA 15: gap ${fmtPct(p.spreadPct, 3)} (margin ${p.marginPct.toFixed(2)}%)`,
         contextLine(`Price ${fmtPrice(p.price)}`, p.ctx, p),
+        ...(p.chop ? [chopLine(p.chop)] : []),
         `Candle closes ${fmtTime(closeAt(p), o.timeZone)} ${tz}; you get CONFIRMED or NOT CONFIRMED then. · <code>${id}</code>`
       );
       break;
@@ -170,8 +184,8 @@ const TYPE_ICON: Record<AlertPayload['type'], string> = { confirmed: '✅', real
 export function alertLine(p: AlertPayload): string {
   const head = `${TYPE_ICON[p.type]} ${dirIcon(p.direction)} ${escapeHtml(p.symbol)} ${p.timeframe}`;
   switch (p.type) {
-    case 'confirmed': return `${head} ${dirWord(p.direction)} confirmed · close ${fmtPrice(p.close)} · ${fmtPct(p.spreadPct, 3)}`;
-    case 'realtime': return `${head} ${dirWord(p.direction)} realtime · price ${fmtPrice(p.price)} · ${fmtPct(p.spreadPct, 3)}`;
+    case 'confirmed': return `${head} ${dirWord(p.direction)} confirmed · close ${fmtPrice(p.close)} · ${fmtPct(p.spreadPct, 3)}${p.chop ? ' · ⚠️ choppy' : ''}`;
+    case 'realtime': return `${head} ${dirWord(p.direction)} realtime · price ${fmtPrice(p.price)} · ${fmtPct(p.spreadPct, 3)}${p.chop ? ' · ⚠️ choppy' : ''}`;
     case 'realtime-cancel': return `${head} ${dirWord(p.direction)} realtime cancelled · ${fmtPct(p.spreadPct, 3)}`;
     case 'not-confirmed': return `${head} ${dirWord(p.direction)} not confirmed · ${fmtPct(p.spreadPct, 3)}`;
   }
@@ -226,7 +240,7 @@ export function renderStatus(st: EngineStatus, now: number): string {
   ].join('\n');
 }
 
-export function renderDailyReport(st: EngineStatus, stats: Readonly<Record<string, number>>, windowMs: number, now: number): string {
+export function renderDailyReport(st: EngineStatus, stats: Readonly<Record<string, number>>, windowMs: number, now: number, forecastLine: string | null = null): string {
   const tz = st.settings.monitoring.timeZone;
   const hours = Math.max(1, Math.round(windowMs / 3_600_000));
   const sent = (stats.sent_confirmed ?? 0) + (stats.sent_realtime ?? 0) + (stats.sent_cancel ?? 0) + (stats.sent_not_confirmed ?? 0) + (stats.sent_notes ?? 0);
@@ -241,6 +255,7 @@ export function renderDailyReport(st: EngineStatus, stats: Readonly<Record<strin
     upPct === null ? 'Live feed: idle' : `Live feed: up ${upPct.toFixed(1)}% · ${n(stats.feed_drops)} drops · price fallback ${n(stats.fallback_minutes)} min`,
     `Delta API: ${n(restCalls)} calls · ${n(stats.rest_fail)} failed · ${n(stats.rest_429)} rate-limited${stats.series_problems ? ` · ${n(stats.series_problems)} late or missing candles` : ''}`,
     `Engine starts: ${n(stats.instance_starts)} (Cloudflare moves the bot between machines now and then; nothing is lost)`,
+    ...(forecastLine ? [forecastLine] : []),
     settingsLine(st.settings)
   ];
   if (st.problems.length) lines.push(`⚠️ Right now: ${escapeHtml(st.problems.join('; '))}`);

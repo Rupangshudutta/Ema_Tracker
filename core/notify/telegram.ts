@@ -122,7 +122,7 @@ export class TelegramClient {
   }
 
   /** Sends one message (HTML parse mode). */
-  async sendMessage(chatId: string, html: string, options: { disablePreview?: boolean; replyMarkup?: InlineKeyboard } = {}): Promise<TelegramResult> {
+  async sendMessage(chatId: string, html: string, options: { disablePreview?: boolean; replyMarkup?: InlineKeyboard; replyTo?: number } = {}): Promise<TelegramResult> {
     if (html.length > TELEGRAM_TEXT_LIMIT) {
       return { ok: false, error: { kind: 'rejected', status: 400, description: `message is ${html.length} characters; split it first` } };
     }
@@ -131,12 +131,44 @@ export class TelegramClient {
       text: html,
       parse_mode: 'HTML',
       link_preview_options: { is_disabled: options.disablePreview ?? true },
-      ...(options.replyMarkup ? { reply_markup: options.replyMarkup } : {})
+      ...(options.replyMarkup ? { reply_markup: options.replyMarkup } : {}),
+      // A reply to an alert (the forecast). If the alert was deleted, the message still goes out, without the link.
+      ...(options.replyTo ? { reply_parameters: { message_id: options.replyTo, allow_sending_without_reply: true } } : {})
     });
     if (!r.ok) return r;
     const id = r.result?.message_id;
     if (typeof id !== 'number') return { ok: false, error: { kind: 'rejected', status: 200, description: 'reply without message_id' } };
     return { ok: true, messageId: id };
+  }
+
+  /** Sends a small file (the daily forecast CSV) as a document, optionally as a reply. One attempt. */
+  async sendDocument(chatId: string, filename: string, content: string, options: { caption?: string; replyTo?: number; mimeType?: string } = {}): Promise<TelegramResult> {
+    const form = new FormData();
+    form.append('chat_id', chatId);
+    form.append('document', new Blob([content], { type: options.mimeType ?? 'text/csv' }), filename);
+    if (options.caption) {
+      form.append('caption', options.caption);
+      form.append('parse_mode', 'HTML');
+    }
+    if (options.replyTo) form.append('reply_parameters', JSON.stringify({ message_id: options.replyTo, allow_sending_without_reply: true }));
+    let res: Response;
+    try {
+      res = await this.fetchFn(`${this.apiBase}/bot${this.token}/sendDocument`, { method: 'POST', body: form, signal: AbortSignal.timeout(this.timeoutMs) });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'TimeoutError' || name === 'AbortError') return { ok: false, error: { kind: 'timeout' } };
+      return { ok: false, error: { kind: 'network', message: this.redact(err instanceof Error ? err.message : String(err)) } };
+    }
+    let body: { ok?: unknown; result?: { message_id?: unknown }; description?: unknown; parameters?: { retry_after?: unknown } } = {};
+    try {
+      body = (await res.json()) as typeof body;
+    } catch {
+      // the status code decides below
+    }
+    if (res.ok && body.ok === true && typeof body.result?.message_id === 'number') return { ok: true, messageId: body.result.message_id };
+    if (res.status === 429) return { ok: false, error: { kind: 'rate-limited', retryAfterMs: (typeof body.parameters?.retry_after === 'number' ? body.parameters.retry_after : 5) * 1000 } };
+    if (res.status >= 500) return { ok: false, error: { kind: 'server', status: res.status } };
+    return { ok: false, error: { kind: 'rejected', status: res.status, description: typeof body.description === 'string' ? this.redact(body.description) : `HTTP ${res.status}` } };
   }
 
   /** Replaces a message's text and buttons. "message is not modified" counts as success. */

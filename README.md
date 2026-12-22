@@ -43,6 +43,7 @@ npm run check        # secret scan, type checks, all tests
 npm run cf:dev       # local Worker (reads .dev.vars; standby without secrets)
 npm run top          # top gainers, losers and volume from live Delta data
 npm run crosses -- --hours=8 --timeframes=15m   # confirmed crosses the bot would have sent
+npm run forecast:measure -- --timeframes=15m,1h  # forecast model test on Delta history (read-only)
 ```
 
 | Folder | What |
@@ -51,13 +52,55 @@ npm run crosses -- --hours=8 --timeframes=15m   # confirmed crosses the bot woul
 | `core/domain` | EMA, closed-candle guard, confirmed and realtime rules, alert IDs |
 | `core/exchange` | Delta India REST client and live-feed messages |
 | `core/store` | SQLite notebook: settings, watchlist, signal state, outbox, counters |
+| `core/forecast` | Forecast (issue #4): indicators, history replay, labels, nearest-neighbour model, walk-forward test, the background job (`service.ts`), its tables (`db.ts`) and its messages (`render.ts`) |
 | `core/app` | Engine, live feed, watchlist rules, outbox, messages, Telegram menus, mini app, HTTP routes |
 | `runtimes/cloudflare` | Worker and Tracker Durable Object |
 | `runtimes/docker` | Node host, Dockerfile, compose file |
 | `test` | Unit, golden (recorded Delta candles) and end-to-end tests against a simulated Delta and Telegram |
 | `docs` | Runbook, settings reference, system design, architecture review |
 
-The v1 bot (Bybit, `main.js`) is retired; its last state is the git tag `v1-final`.
+The v1 bot (Bybit, `main.js`) is retired. Its code is on the `Simple` and `Complex-binance` branches; the
+`v1-final` tag that older docs mention was never pushed to GitHub. The unused v1 ML code (`src/ml`, `TensorFlow.js`)
+was removed; v2's forecast work lives in `core/forecast`.
+
+## Forecast
+
+A per-coin forecast for CONFIRMED crosses, learned from each coin's own past crosses on Delta (nearest neighbours,
+with all coins as a fallback while a coin has fewer than 30 past crosses). Each forecast says:
+
+- how far the move is likely to run before the opposite cross (low, likely and high)
+- the likely best move and close within a fixed window of candles
+- how long the move is likely to last, and when it usually peaks
+- the chance of reaching ±1% and ±2%, and the market state (trending or choppy)
+- a confidence (High, Medium, Low) from the model's own walk-forward test
+
+**Off by default.** Nothing below happens until you turn on Settings > Forecast.
+
+| What | Where | What it does |
+| --- | --- | --- |
+| Forecast | Settings button, or the panel | On: history downloads in the background (12 months for 15m and up, 90 days for 1m to 5m), each watched coin and timeframe gets a model, and each CONFIRMED alert gets its forecast as a reply. Off: all forecast work stops |
+| Hide choppy alerts | Settings button, or the panel | On: CONFIRMED and REALTIME alerts in a choppy market are not sent (still stored, learned from and counted). A realtime alert that was sent always gets its result. Off: they carry a ⚠️ Market: choppy line |
+| Auto add | Settings button | Off: only coins you add join the watchlist |
+| Realtime forecasts | Panel | Also reply to REALTIME alerts (rougher; not scored). Off by default |
+| Fixed window | Panel | Candles per timeframe for the window part of the forecast (1 to 300). A change replays the history with the new window |
+| Model on/off | Panel | Switch one coin and timeframe off: no forecasts or new history for it |
+
+**Forecast models panel**: Settings > 🔮 Forecast models opens a mini app (private chat on Cloudflare, admins only)
+listing every model with its history, replay and test progress, the runs it learned from, its confidence, how often
+its live forecasts landed in range, and its on/off switch.
+
+**Automatic feedback**: every finished run is measured and its forecast scored. The 09:00 report gets one line
+(how many forecasts finished and how many landed in the likely range; about 50% is honest), and the results come
+as a CSV file in a reply to the report. No message is sent per result.
+
+**Free plan**: forecast work never shares a run with alert work. It runs in short wake-ups of its own, one small piece
+each (a page of history, a slice of replay, one model test, one forecast), so a Cloudflare run stays near the free
+plan's 10 ms of CPU. History for a new coin therefore loads over minutes to hours; the panel shows how far it is.
+
+Code in `core/forecast`; requirements in issue #4; every setting in [docs/SETTINGS_REFERENCE.md](docs/SETTINGS_REFERENCE.md).
+
+**Before a rollback to older code**: turn Forecast off and Auto add on first. Older code does not know those settings
+and would fall back to all-default settings until they are back at their defaults. Its tables are simply ignored.
 
 ## Security
 

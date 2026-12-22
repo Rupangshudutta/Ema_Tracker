@@ -1,0 +1,117 @@
+// The forecast and choppy-market changes inside the running engine (fake Delta, Telegram and clock): what the owner
+// approved on 2026-12-22. With every forecast setting at its default the older engine tests run unchanged.
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { TIMEFRAME_MS } from '../core/config/settings.ts';
+import { FakeWorld, MIN, makeEngine, runUntil } from './fake-world.ts';
+
+const TF = TIMEFRAME_MS['15m'];
+const START = Date.UTC(2026, 9, 20, 3, 0, 0);
+/** Sideways: a small wave every ~9 candles, so EMA 9 and 15 cross often (a choppy market). */
+const zigzag = (t: number): number => 100 + Math.sin((t / TF) * 0.7) * 0.6;
+const CONFIRMED = /✅ <b>CONFIRMED<\/b>/;
+const REALTIME = /⚡ <b>REALTIME<\/b>/;
+
+function world(): FakeWorld {
+  const w = new FakeWorld(START - 60 * MIN + 3500);
+  w.coins.set('ZIGUSD', { turnover: 300e6, price: zigzag });
+  return w;
+}
+
+describe('engine: choppy market (owner-approved)', () => {
+  it('labels choppy CONFIRMED alerts when Hide choppy alerts is off', async () => {
+    const w = world();
+    const engine = makeEngine(w);
+    await runUntil(w, engine, START + 4 * 60 * MIN);
+    const confirmed = w.sent().filter(t => CONFIRMED.test(t));
+    assert.ok(confirmed.length > 0, 'the sideways coin crosses');
+    assert.ok(confirmed.every(t => /⚠️ Market: choppy/.test(t)), 'each one carries the choppy line');
+  });
+
+  it('sends no choppy CONFIRMED or REALTIME alerts when Hide choppy alerts is on, and counts them', async () => {
+    const w = world();
+    const engine = makeEngine(w);
+    assert.ok(engine.updateSettings('test', 'test', s => ({ ...s, forecast: { ...s.forecast, hideChoppy: true } })).ok);
+    await runUntil(w, engine, START + 4 * 60 * MIN);
+    for (let m = 0; m < 30; m++) {
+      w.now += MIN;
+      w.tick('ZIGUSD');
+      await engine.wake();
+    }
+    const texts = w.sent();
+    assert.equal(texts.filter(t => CONFIRMED.test(t) || REALTIME.test(t) || /NOT CONFIRMED|REALTIME CANCELLED/.test(t)).length, 0);
+    const stats = engine.store.peekStats();
+    assert.ok((stats.alerts_hidden_choppy ?? 0) > 0, 'hidden alerts are counted for the daily report');
+  });
+});
+
+describe('engine: Hide choppy keeps each alert story whole', () => {
+  it('a REALTIME alert that was sent always gets its result, even when the close reads choppy', async () => {
+    const w = world();
+    const engine = makeEngine(w);
+    assert.ok(engine.updateSettings('test', 'test', s => ({ ...s, forecast: { ...s.forecast, hideChoppy: true } })).ok);
+    await runUntil(w, engine, START + 2 * 60 * MIN);
+    // Each last close reads "not choppy" for the realtime decision, while every close itself is choppy.
+    const chop = (engine as unknown as { chop: Map<string, unknown> }).chop;
+    for (let m = 0; m < 6 * 60; m++) {
+      chop.set('ZIGUSD|15m', null);
+      w.now += MIN;
+      w.heartbeat();
+      w.tick('ZIGUSD');
+      await engine.wake();
+      w.now += 4000;
+      await engine.wake();
+    }
+    const texts = w.sent();
+    const realtime = texts.filter(t => REALTIME.test(t));
+    assert.ok(realtime.length > 0, 'realtime alerts were sent');
+    for (const r of realtime) {
+      const close = /closes (\d\d:\d\d)/.exec(r)![1]!;
+      const followed = texts.slice(texts.indexOf(r) + 1).some(t => (CONFIRMED.test(t) && t.includes(`–${close}`)) || t.includes(`at the ${close}`) || (/REALTIME CANCELLED/.test(t) && t.includes(close)));
+      assert.ok(followed, `the ${close} realtime alert got its result`);
+    }
+  });
+});
+
+describe('engine: forecast replies (owner-approved)', () => {
+  it('loads history in the background and replies to each CONFIRMED alert with its forecast', async () => {
+    const w = world();
+    w.coins.set('BTCUSD', { turnover: 900e6, price: t => 30000 + Math.sin(t / TF / 40) * 300 });
+    const engine = makeEngine(w);
+    assert.ok(engine.updateSettings('test', 'test', s => ({ ...s, forecast: { ...s.forecast, enabled: true } })).ok);
+    await runUntil(w, engine, START + 10 * 60 * MIN);
+    const panel = engine.forecastPanel();
+    const zig = panel.models.find(m => m.symbol === 'ZIGUSD' && m.timeframe === '15m')!;
+    assert.equal(zig.history, 1, 'a year of history loaded');
+    assert.ok(zig.events.up + zig.events.down > 100, `learned runs ${zig.events.up + zig.events.down}`);
+
+    const calls = w.telegram.filter(c => c.method === 'sendMessage');
+    const forecasts = calls.filter(c => /📈 <b>Forecast<\/b>/.test(String(c.body.text)));
+    assert.ok(forecasts.length > 0, 'forecasts were sent');
+    for (const f of forecasts) {
+      const reply = f.body.reply_parameters as { message_id: number } | undefined;
+      assert.ok(reply, 'a forecast is a reply');
+      const target = calls.find(c => CONFIRMED.test(String(c.body.text)) && w.telegram.indexOf(c) < w.telegram.indexOf(f));
+      assert.ok(target, 'it comes after a CONFIRMED alert');
+    }
+  });
+
+  it('switching Forecast off stops every download', async () => {
+    const w = world();
+    let deep = 0; // candle requests reaching back more than two days: only the history download does that
+    const fetchFn = w.fetch;
+    w.fetch = (url, init) => {
+      const u = new URL(String(url));
+      if (u.pathname === '/v2/history/candles' && Number(u.searchParams.get('start')) * 1000 < w.now - 2 * 86_400_000) deep++;
+      return fetchFn(url, init);
+    };
+    const engine = makeEngine(w);
+    assert.ok(engine.updateSettings('test', 'test', s => ({ ...s, forecast: { ...s.forecast, enabled: true } })).ok);
+    await runUntil(w, engine, START + 5 * MIN);
+    assert.ok(deep > 0, 'history download started');
+    assert.ok(engine.updateSettings('test', 'test', s => ({ ...s, forecast: { ...s.forecast, enabled: false } })).ok);
+    const at = deep;
+    await runUntil(w, engine, START + 60 * MIN);
+    assert.equal(deep, at, 'no history downloads while off');
+  });
+});

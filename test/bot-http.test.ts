@@ -123,6 +123,40 @@ describe('HTTP routes', () => {
     assert.equal(calls(w, 'sendMessage').length, 1);
   });
 
+  it('forecast panel and settings buttons: admin only, every change saved and audited', async () => {
+    const { w, engine } = setup();
+    await runUntil(w, engine, START + MIN);
+    const page = await handleHttp(new Request(`${BASE}/forecast-app`), engine);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+    assert.equal((await handleHttp(new Request(`${BASE}/api/forecast`), engine)).status, 401);
+    const initData = await signInitData({ auth_date: String(Math.floor(w.now / 1000)), user: JSON.stringify({ id: Number(CHAT) }) }, TOKEN);
+    const headers = { 'x-telegram-init-data': initData, 'content-type': 'application/json' };
+    const stranger = await signInitData({ auth_date: String(Math.floor(w.now / 1000)), user: JSON.stringify({ id: 999 }) }, TOKEN);
+    assert.equal((await handleHttp(new Request(`${BASE}/api/forecast`, { headers: { 'x-telegram-init-data': stranger } }), engine)).status, 403);
+    const view = (await (await handleHttp(new Request(`${BASE}/api/forecast`, { headers }), engine)).json()) as { settings: { enabled: boolean }; models: { symbol: string; timeframe: string; on: boolean }[] };
+    assert.equal(view.settings.enabled, false);
+    assert.ok(view.models.some(m => m.symbol === 'BTCUSD' && m.timeframe === '15m'), 'each watched coin and timeframe is listed');
+    const post = (body: unknown) => handleHttp(new Request(`${BASE}/api/forecast`, { method: 'POST', headers, body: JSON.stringify(body) }), engine);
+    assert.equal((await post({ action: 'settings', enabled: true, realtime: true, windowBars: { '15m': 20 } })).status, 200);
+    assert.deepEqual([engine.settings().forecast.enabled, engine.settings().forecast.realtime, engine.settings().forecast.windowBars], [true, true, { '15m': 20 }]);
+    assert.equal((await post({ action: 'settings', windowBars: { '15m': 0 } })).status, 422, 'bad window refused');
+    assert.equal((await post({ action: 'model', symbol: 'BTCUSD', timeframe: '15m', on: false })).status, 200);
+    assert.deepEqual(engine.settings().forecast.disabled, ['BTCUSD|15m']);
+    await post({ action: 'model', symbol: 'BTCUSD', timeframe: '15m', on: true });
+    assert.deepEqual(engine.settings().forecast.disabled, []);
+
+    // The /settings buttons.
+    await engine.handleTelegramUpdate(callback('hc'));
+    assert.equal(engine.settings().forecast.hideChoppy, true);
+    await engine.handleTelegramUpdate(callback('aa'));
+    assert.equal(engine.settings().coins.autoAdd, false);
+    await engine.handleTelegramUpdate(callback('fc'));
+    assert.equal(engine.settings().forecast.enabled, false);
+    await engine.handleTelegramUpdate(callback('fc', 999));
+    assert.equal(engine.settings().forecast.enabled, false, 'a stranger cannot change it');
+  });
+
   it('mini app API: lists coins and saves ticks for the admin only', async () => {
     const { w, engine } = setup();
     await runUntil(w, engine, START + MIN);

@@ -12,7 +12,9 @@ import type { OutboxRow, Store } from '../store/store.ts';
 import { LATE_AFTER_MS, renderAlert, renderDigest, renderMissed, type AlertPayload, type MessagePayload } from './messages.ts';
 
 export interface Sender {
-  sendMessage(chatId: string, html: string): Promise<TelegramResult>;
+  sendMessage(chatId: string, html: string, options?: { replyTo?: number }): Promise<TelegramResult>;
+  /** Optional: a file with the note as its caption (the daily forecast CSV). */
+  sendDocument?(chatId: string, filename: string, content: string, options?: { caption?: string; replyTo?: number; mimeType?: string }): Promise<TelegramResult>;
 }
 
 export interface DeliverOptions {
@@ -44,6 +46,10 @@ const LATE_WINDOW_MS = SYSTEM.delivery.lateWindowMinutes * 60_000;
 const BLOCKED_RETRY_MS = 10 * 60_000;
 
 const retryDelay = (attempts: number): number => Math.min(15_000 * 2 ** attempts, 5 * 60_000);
+/** A reply waits this long for the message it answers to go out. */
+const REPLY_WAIT_MS = 15_000;
+/** Telegram's caption limit (characters). */
+const CAPTION_MAX = 1024;
 
 const STAT_KEY: Record<MessagePayload['type'], string> = {
   confirmed: 'sent_confirmed',
@@ -102,7 +108,7 @@ export async function deliver(o: DeliverOptions): Promise<DeliveryReport> {
   report.failed = broken.length;
 
   /** Sends text (split if needed); returns the first message ID, null when out of budget, or the failure. */
-  const sendText = async (html: string): Promise<{ ok: true; messageId: number } | { ok: false; error: TelegramFailure } | null> => {
+  const sendText = async (html: string, replyTo?: number): Promise<{ ok: true; messageId: number } | { ok: false; error: TelegramFailure } | null> => {
     const parts = splitMessage(html);
     if (o.maxSends - report.calls < parts.length) {
       report.more = true;
@@ -111,7 +117,7 @@ export async function deliver(o: DeliverOptions): Promise<DeliveryReport> {
     let first: number | null = null;
     for (const part of parts) {
       report.calls++;
-      const r = await o.sender.sendMessage(o.chatId, part);
+      const r = await o.sender.sendMessage(o.chatId, part, first === null && replyTo !== undefined ? { replyTo } : {});
       if (!r.ok) return r;
       first ??= r.messageId;
     }
@@ -178,9 +184,37 @@ export async function deliver(o: DeliverOptions): Promise<DeliveryReport> {
       }
     }
 
+    // Replies last, so a note and its reply that are due together go out in the right order in one run.
+    noteRows.sort((a, b) => Number(a.payload.type === 'note' && !!a.payload.replyTo) - Number(b.payload.type === 'note' && !!b.payload.replyTo));
     for (const n of noteRows) {
       if (n.payload.type !== 'note') continue;
-      const r = await sendText(n.payload.html);
+      // A reply (forecast to its alert, forecast file to the daily report) goes out only after the message it answers.
+      let replyTo: number | undefined;
+      if (n.payload.replyTo) {
+        const target = store.messageRef(n.payload.replyTo);
+        if (target?.status === 'pending') {
+          store.retryLater([n.row.id], now + REPLY_WAIT_MS, 'waiting for the message it replies to');
+          continue;
+        }
+        if (!target || (target.status !== 'sent' && target.status !== 'missed')) {
+          // A reply makes no sense on its own: dropped when the message it answers was never sent.
+          store.markOutbox([n.row.id], 'suppressed', now, null, `the message it replies to was ${target ? target.status : 'never queued'}`);
+          continue;
+        }
+        replyTo = target.messageId ?? undefined;
+      }
+      const doc = n.payload.document;
+      let r: Awaited<ReturnType<typeof sendText>>;
+      if (doc && o.sender.sendDocument) {
+        if (o.maxSends - report.calls < 1) {
+          report.more = true;
+          return report;
+        }
+        report.calls++;
+        r = await o.sender.sendDocument(o.chatId, doc.filename, doc.content, { caption: n.payload.html.slice(0, CAPTION_MAX), ...(replyTo !== undefined ? { replyTo } : {}), ...(doc.mimeType ? { mimeType: doc.mimeType } : {}) });
+      } else {
+        r = await sendText(n.payload.html, replyTo);
+      }
       if (!r) return report;
       if (!r.ok) {
         if (onFailure(r.error, [n.row])) return report;

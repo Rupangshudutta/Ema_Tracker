@@ -28,6 +28,14 @@ function miniAppUrl(engine: Engine): string | null {
   return `${env.publicBaseUrl.replace(/\/$/, '')}/app`;
 }
 
+/** The Forecast models control panel (same rules as the coin picker). */
+function forecastAppUrl(engine: Engine): string | null {
+  const app = miniAppUrl(engine);
+  return app ? `${app.replace(/\/app$/, '')}/forecast-app` : null;
+}
+
+const onOff = (v: boolean): string => (v ? 'on' : 'off');
+
 function pausedUntil(engine: Engine): number | null {
   const until = engine.settings().delivery.pausedUntil;
   return until !== null && until > engine.now() ? until : null;
@@ -70,6 +78,7 @@ function removalRule(s: UserSettings): string {
 
 function settingsScreen(engine: Engine): Screen {
   const s = engine.settings();
+  const forecastApp = forecastAppUrl(engine);
   return {
     html: [
       '⚙️ <b>Settings</b>',
@@ -78,13 +87,19 @@ function settingsScreen(engine: Engine): Screen {
       `<b>Removal</b> ${REMOVAL_LABEL[s.coins.removal]}: ${removalRule(s)}.`,
       `<b>New coins start on</b> ${s.coins.defaultTimeframes.join(', ')}.`,
       `<b>Cancel notes</b> ${s.realtime.cancelNotes ? 'on' : 'off'}: a short note when a realtime cross reverses before the close.`,
-      `<b>Daily report</b> at ${s.monitoring.dailyReportTime} ${tzLabel(s.monitoring.timeZone)}.`
+      `<b>Daily report</b> at ${s.monitoring.dailyReportTime} ${tzLabel(s.monitoring.timeZone)}.`,
+      `<b>Auto add</b> ${onOff(s.coins.autoAdd)}: ${s.coins.autoAdd ? 'coins above the volume filter join the watchlist by themselves' : 'only coins you add join the watchlist'}.`,
+      `<b>Forecast</b> ${onOff(s.forecast.enabled)}: ${s.forecast.enabled ? 'history is loaded and each CONFIRMED alert gets a forecast reply' : 'no history download, training or forecasts'}.`,
+      `<b>Hide choppy alerts</b> ${onOff(s.forecast.hideChoppy)}: ${s.forecast.hideChoppy ? 'confirmed and realtime alerts in a choppy market are not sent (they are still counted)' : 'alerts in a choppy market are sent with a ⚠️ choppy line'}.`
     ].join('\n'),
     keyboard: {
       inline_keyboard: [
         [button(`Margin ${s.signal.marginPct.toFixed(2)}%`, 'nav:m'), button(`Volume ${fmtUsd(s.coins.volumeThresholdUsd)}`, 'nav:v')],
         [button(`New coins: ${s.coins.defaultTimeframes.join(', ')}`, 'nav:tf'), button(`Removal: ${REMOVAL_LABEL[s.coins.removal]}`, 'nav:rm')],
-        [button(`Cancel notes: ${s.realtime.cancelNotes ? 'on' : 'off'}`, 'cn'), button(`Report ${s.monitoring.dailyReportTime}`, 'nav:rt')],
+        [button(`Auto add: ${onOff(s.coins.autoAdd)}`, 'aa'), button(`Cancel notes: ${s.realtime.cancelNotes ? 'on' : 'off'}`, 'cn')],
+        [button(`🔮 Forecast: ${onOff(s.forecast.enabled)}`, 'fc'), button(`Hide choppy: ${onOff(s.forecast.hideChoppy)}`, 'hc')],
+        ...(forecastApp ? [[{ text: '🔮 Forecast models', web_app: { url: forecastApp } }]] : []),
+        [button(`Report ${s.monitoring.dailyReportTime}`, 'nav:rt')],
         back()
       ]
     }
@@ -276,6 +291,21 @@ async function onCallback(engine: Engine, data: string, actor: string): Promise<
       const on = !engine.settings().realtime.cancelNotes;
       const r = engine.updateSettings(`cancel notes ${on ? 'on' : 'off'}`, actor, s => ({ ...s, realtime: { cancelNotes: on } }));
       return r.ok ? { screen: settingsScreen(engine), toast: `Cancel notes ${on ? 'on' : 'off'}` } : failed(r.errors);
+    }
+    case 'aa': {
+      const on = !engine.settings().coins.autoAdd;
+      const r = engine.updateSettings(`auto add ${onOff(on)}`, actor, s => ({ ...s, coins: { ...s.coins, autoAdd: on } }));
+      return r.ok ? { screen: settingsScreen(engine), toast: on ? 'Auto add on: coins above the filter join by themselves' : 'Auto add off: only coins you add join' } : failed(r.errors);
+    }
+    case 'fc': {
+      const on = !engine.settings().forecast.enabled;
+      const r = engine.updateSettings(`forecast ${onOff(on)}`, actor, s => ({ ...s, forecast: { ...s.forecast, enabled: on } }));
+      return r.ok ? { screen: settingsScreen(engine), toast: on ? 'Forecast on: history loads in the background' : 'Forecast off: all forecast work stopped' } : failed(r.errors);
+    }
+    case 'hc': {
+      const on = !engine.settings().forecast.hideChoppy;
+      const r = engine.updateSettings(`hide choppy alerts ${onOff(on)}`, actor, s => ({ ...s, forecast: { ...s.forecast, hideChoppy: on } }));
+      return r.ok ? { screen: settingsScreen(engine), toast: on ? 'Choppy alerts are hidden' : 'Choppy alerts are sent with a label' } : failed(r.errors);
     }
     case 'rt': {
       const r = engine.updateSettings(`daily report time -> ${value}`, actor, s => ({ ...s, monitoring: { ...s.monitoring, dailyReportTime: value } }));
