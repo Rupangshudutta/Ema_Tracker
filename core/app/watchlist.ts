@@ -93,7 +93,8 @@ export function applyUniverse(
     out.resumed.push(row.symbol);
   }
 
-  const newcomers = [...universe.values()].filter(t => !known.has(t.symbol) && qualifies(t, s)).sort((a, b) => b.turnoverUsd24h - a.turnoverUsd24h);
+  // Auto add off (2026-12-22): no coin joins by itself; coins already on the list are handled as above.
+  const newcomers = [...universe.values()].filter(t => s.coins.autoAdd && !known.has(t.symbol) && qualifies(t, s)).sort((a, b) => b.turnoverUsd24h - a.turnoverUsd24h);
   for (const t of newcomers) {
     if (active >= cap) {
       out.overCap++;

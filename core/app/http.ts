@@ -4,6 +4,9 @@
 //   GET  /app, /app.js           the coin-picker mini app
 //   GET  /api/coins              mini app data (Telegram-signed initData required, admins only)
 //   POST /api/coins              tick timeframes for a coin
+//   GET  /forecast-app(.js)      the Forecast models control panel (mini app)
+//   GET  /api/forecast           control panel data (same Telegram sign-in as /api/coins)
+//   POST /api/forecast           forecast settings, fixed windows, one model on or off
 //   GET  /open/delta/<SYMBOL>    302 to Delta's app link (links in alerts sent while the old open-in-app page existed)
 //   POST /api/sync/heartbeat     Docker spare checks in (Cloudflare only; key derived from the bot token)
 //   GET  /api/sync/state         settings and watchlist for the Docker spare
@@ -11,10 +14,11 @@
 import { safeEqual, syncKey, validateInitData, webhookSecret } from './auth.ts';
 import type { Engine } from './engine.ts';
 import { MINI_APP_CSP, MINI_APP_HTML, MINI_APP_JS } from './miniapp.ts';
+import { FORECAST_APP_CSP, FORECAST_APP_HTML, FORECAST_APP_JS } from './forecastapp.ts';
 import { deltaAppUrl } from './links.ts';
 import type { TelegramUpdate } from '../notify/telegram.ts';
 import type { PortableState } from '../store/store.ts';
-import { SYSTEM } from '../config/settings.ts';
+import { SYSTEM, isTimeframe, type Timeframe, type UserSettings } from '../config/settings.ts';
 
 const MAX_BODY_BYTES = 256 * 1024;
 const STALL_MS = 3 * 60_000;
@@ -45,6 +49,9 @@ export async function handleHttp(request: Request, engine: Engine): Promise<Resp
     if (path === '/app' && method === 'GET') return new Response(MINI_APP_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': MINI_APP_CSP, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' } });
     if (path === '/app.js' && method === 'GET') return new Response(MINI_APP_JS, { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' } });
     if (path === '/api/coins' && (method === 'GET' || method === 'POST')) return await coins(request, engine);
+    if (path === '/forecast-app' && method === 'GET') return new Response(FORECAST_APP_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': FORECAST_APP_CSP, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' } });
+    if (path === '/forecast-app.js' && method === 'GET') return new Response(FORECAST_APP_JS, { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' } });
+    if (path === '/api/forecast' && (method === 'GET' || method === 'POST')) return await forecastApi(request, engine);
     if (path.startsWith('/open/delta/') && method === 'GET') {
       // Alerts sent while the open-in-app page existed (commit d14347d) link here; send them on to Delta's app link.
       const symbol = path.slice('/open/delta/'.length);
@@ -128,6 +135,45 @@ async function coins(request: Request, engine: Engine): Promise<Response> {
   const r = engine.setCoinTimeframes(body.symbol, body.timeframes as string[], `user:${auth.userId} (mini app)`);
   if (!r.ok) return json({ error: r.reason }, 422);
   return json({ ok: true, message: r.message, coin: engine.coinList().find(c => c.symbol === body.symbol) ?? null, ...summary() });
+}
+
+async function forecastApi(request: Request, engine: Engine): Promise<Response> {
+  const env = engine.env;
+  if (!env) return json({ error: 'The bot is not configured yet.' }, 503);
+  const auth = await validateInitData(request.headers.get('x-telegram-init-data') ?? '', env.telegramBotToken, engine.now());
+  if (!auth.ok) return json({ error: `Not signed in: ${auth.reason}` }, 401);
+  if (!env.adminUserIds.includes(String(auth.userId))) return json({ error: 'This bot is private.' }, 403);
+  const view = (): Response => {
+    const st = engine.status();
+    return json({ ...engine.forecastPanel(), role: st.role, starting: st.starting });
+  };
+  if (request.method === 'GET') return view();
+
+  const st = engine.status();
+  if (st.role !== 'active') return json({ error: st.starting ? 'The bot is starting: try again in a few seconds.' : 'Cloudflare is on standby (the Docker spare is sending alerts).' }, 409);
+  const body = (await readJson(request)) as Record<string, unknown> | undefined;
+  const actor = `user:${auth.userId} (forecast panel)`;
+  if (body?.action === 'model') {
+    if (typeof body.symbol !== 'string' || typeof body.timeframe !== 'string' || !isTimeframe(body.timeframe) || typeof body.on !== 'boolean') return json({ error: 'Bad request' }, 400);
+    const r = engine.setForecastModel(body.symbol.toUpperCase(), body.timeframe, body.on, actor);
+    return r.ok ? view() : json({ error: r.errors.join('; ') }, 422);
+  }
+  if (body?.action === 'settings') {
+    const patch: Partial<UserSettings['forecast']> = {};
+    for (const k of ['enabled', 'hideChoppy', 'realtime'] as const) {
+      if (body[k] === undefined) continue;
+      if (typeof body[k] !== 'boolean') return json({ error: `${k} must be true or false` }, 400);
+      patch[k] = body[k] as boolean;
+    }
+    if (body.windowBars !== undefined) {
+      const wb = body.windowBars;
+      if (typeof wb !== 'object' || wb === null || Array.isArray(wb)) return json({ error: 'windowBars must be an object' }, 400);
+      patch.windowBars = wb as Partial<Record<Timeframe, number>>; // checked by the settings validator
+    }
+    const r = engine.updateSettings(`forecast panel: ${Object.keys(patch).join(', ') || 'nothing'}`, actor, s => ({ ...s, forecast: { ...s.forecast, ...patch } }));
+    return r.ok ? view() : json({ error: r.errors.join('; ') }, 422);
+  }
+  return json({ error: 'Bad request' }, 400);
 }
 
 async function sync(request: Request, engine: Engine, path: string, method: string): Promise<Response> {

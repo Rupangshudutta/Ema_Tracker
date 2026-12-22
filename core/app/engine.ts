@@ -24,6 +24,9 @@ import { fmtUsd, notes, renderDailyReport, type AlertPayload, type StartKind, ty
 import { deltaAppUrl, tradingViewUrl } from './links.ts';
 import { deliver } from './outbox.ts';
 import { applyUniverse, editCoin, qualifies } from './watchlist.ts';
+import { ForecastDb } from '../forecast/db.ts';
+import type { ChopInfo } from '../forecast/render.ts';
+import { chopInfo, ForecastService, modelKey, type ModelStatus } from '../forecast/service.ts';
 
 export type RuntimeName = 'Cloudflare' | 'Docker';
 export type Role = 'active' | 'standby';
@@ -112,6 +115,8 @@ const PRUNE_EVERY_MS = 60 * MINUTE_MS;
 const PAUSE_FOREVER_MS = 30 * 24 * 60 * MINUTE_MS;
 /** Restarts with less downtime than this (Cloudflare moving the desk worker) get no start message. */
 const START_NOTE_AFTER_DOWN_MS = 2 * MINUTE_MS;
+/** Delta calls the forecast's history download may use per minute in Docker (no budget there; be kind to Delta). */
+const FORECAST_DOCKER_CALLS = 30;
 /** Bump to redo setWebhook, the command list and the menu button on the next start (2: /top added). */
 const SETUP_VERSION = '2';
 
@@ -202,11 +207,23 @@ export class Engine {
   /** Last failed on-demand ticker fetch: screens skip Delta for a while after one, so taps stay quick while it is down. */
   private tickersFailedAt = 0;
 
+  /** Forecast (issue #4): stored history, models and scores. Does nothing while Forecast is off. */
+  readonly forecast: ForecastService;
+  /** Choppy-market reading at the last close of each series, for the realtime alerts of the next candle. */
+  private chop = new Map<string, ChopInfo | null>();
+  /** Realtime forecasts asked for since the last run (only when realtime forecasts are on). */
+  private realtimeForecastJobs: { alertId: string; symbol: string; tf: Timeframe; direction: 'up' | 'down'; price: number }[] = [];
+  private forecastPrunedAt = 0;
+  /** Forecast work runs in wake-ups of its own, never in the one that handles alerts (free plan: 10 ms of CPU each). */
+  private forecastAt: number | null = null;
+  private forecastStepAt = 0;
+
   constructor(store: Store, host: EngineHost, env: RuntimeEnv | null, configProblems: string[]) {
     this.store = store;
     this.host = host;
     this.env = env;
     this.configProblems = configProblems;
+    this.forecast = new ForecastService(new ForecastDb(store.sql), PAIR, line => this.print(line));
     this.localNow = host.now ?? Date.now;
     this.startedAt = this.localNow();
     this.feed = new Feed(
@@ -294,7 +311,7 @@ export class Engine {
 
   /** Local time of the next thing that needs doing. */
   nextWakeLocal(): number {
-    const times = [this.nextMinuteAt || this.now(), this.followUpAt, this.deliverAt, this.feed.nextWakeAt()].filter((t): t is number => t !== null);
+    const times = [this.nextMinuteAt || this.now(), this.followUpAt, this.deliverAt, this.forecastAt, this.feed.nextWakeAt()].filter((t): t is number => t !== null);
     return Math.min(...times) - this.clockOffsetMs;
   }
 
@@ -307,8 +324,36 @@ export class Engine {
     } else if (this.followUpAt !== null && now >= this.followUpAt) {
       this.followUpAt = null;
       await this.confirmedCycle(now, budget);
+    } else if (this.forecastAt !== null && now >= this.forecastAt) {
+      // Only when nothing alert-related ran in this wake-up: forecast work can never delay or break an alert.
+      this.forecastAt = null;
+      await this.forecastWake(now, budget);
     }
     if (this.deliverAt !== null && this.now() >= this.deliverAt) await this.deliverNow(budget);
+  }
+
+  private scheduleForecast(at: number): void {
+    if (this.forecastAt === null || at < this.forecastAt) this.forecastAt = at;
+    this.requestWake(at);
+  }
+
+  /**
+   * One piece of forecast work: a waiting forecast first (it answers an alert that just went out), otherwise, once a
+   * minute, the background step. Docker has no CPU limit per run and does everything due at once.
+   */
+  private async forecastWake(now: number, budget: Budget): Promise<void> {
+    const s = this.store.settings();
+    if (this.role !== 'active' || !s.forecast.enabled) {
+      this.realtimeForecastJobs = [];
+      return;
+    }
+    const docker = this.host.callBudget === Number.POSITIVE_INFINITY;
+    if (await this.makeForecasts(now, docker ? 50 : 1)) await this.deliverNow(budget);
+    else if (now - this.forecastStepAt >= 50_000) {
+      this.forecastStepAt = now;
+      await this.forecastStep(now, budget);
+    }
+    if (this.realtimeForecastJobs.length || this.forecast.hasWork(now)) this.scheduleForecast(this.now() + 1000);
   }
 
   private requestWake(at: number): void {
@@ -348,6 +393,7 @@ export class Engine {
     if (this.host.runtime === 'Docker') await this.syncWithCloudflare(now, budget);
     await this.deliverNow(budget);
     await this.healthPing(now, budget);
+    if (this.role === 'active' && this.store.settings().forecast.enabled) this.scheduleForecast(now + 20_000);
     this.housekeeping(now);
   }
 
@@ -858,6 +904,10 @@ export class Engine {
     // to Auto removes at once the coins already below the filter for long enough.
     if (before.coins.volumeThresholdUsd !== after.coins.volumeThresholdUsd || before.coins.removal !== after.coins.removal) this.applyWatchlist(now, NOT_TRADING_GRACE_MS);
     if (after.delivery.pausedUntil !== null && after.delivery.pausedUntil > now) this.store.setMeta('pause_noted', '1');
+    if (before.forecast.enabled !== after.forecast.enabled) {
+      this.forecast.setEnabled(after.forecast.enabled);
+      if (after.forecast.enabled) this.requestWake(now);
+    }
   }
 
   pause(minutes: number | null, actor: string): { ok: true; until: number } | { ok: false; errors: string[] } {
@@ -965,18 +1015,30 @@ export class Engine {
     const messages: { id: string; payload: AlertPayload; eventAt: number }[] = [];
     const ctx = this.tickerContext(symbol);
     const rt = prior ? (latest?.rt ?? null) : null;
+    // Choppy market (owner-approved change, 2026-12-22): the alert gets a label line, and with Hide choppy alerts on it
+    // is not sent at all. Hidden crosses are still recorded for the forecast.
+    const chop = safeChop(check.candles, margin);
+    const hide = s.forecast.hideChoppy && chop?.choppy === true;
+    const closeCrosses: { candleStart: number; direction: 'up' | 'down'; close: number; hidden: boolean }[] = [];
     for (const c of res.crosses) {
+      closeCrosses.push({ candleStart: c.candleStart, direction: c.direction, close: c.close, hidden: hide });
+      if (hide) {
+        this.count('alerts_hidden_choppy');
+        continue;
+      }
       const outcome = closeOutcome(c.candleStart, rt, c);
       const earlier = rt !== null && rt.candleStart === c.candleStart && rt.alerted === c.direction;
       messages.push({
         id: await alertId({ kind: 'confirmed', symbol, timeframe: tf, candleStart: c.candleStart, direction: c.direction }),
-        payload: { type: 'confirmed', symbol, timeframe: tf, direction: c.direction, candleStart: c.candleStart, close: c.close, spreadPct: c.spreadPct, marginPct: margin, realtimeAt: earlier ? (latest?.rtAlertedAt ?? null) : null, realtimeCancelled: outcome === 'confirmed-after-cancel', ctx },
+        payload: { type: 'confirmed', symbol, timeframe: tf, direction: c.direction, candleStart: c.candleStart, close: c.close, spreadPct: c.spreadPct, marginPct: margin, realtimeAt: earlier ? (latest?.rtAlertedAt ?? null) : null, realtimeCancelled: outcome === 'confirmed-after-cancel', ctx, ...(chop?.choppy ? { chop } : {}) },
         eventAt: c.candleStart + interval
       });
     }
     if (rt?.alerted && rt.candleStart <= res.state.lastCloseStart && !res.crosses.some(c => c.candleStart === rt.candleStart)) {
       const outcome = closeOutcome(rt.candleStart, rt, null);
-      if (outcome === 'realtime-not-confirmed' || (outcome === 'realtime-cancelled' && !s.realtime.cancelNotes)) {
+      // A realtime alert hidden as choppy gets no NOT CONFIRMED follow-up either.
+      const shown = !s.forecast.hideChoppy || this.store.hasMessage(await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: rt.candleStart, direction: rt.alerted }));
+      if (shown && (outcome === 'realtime-not-confirmed' || (outcome === 'realtime-cancelled' && !s.realtime.cancelNotes))) {
         messages.push({
           id: await alertId({ kind: 'not-confirmed', symbol, timeframe: tf, candleStart: rt.candleStart, direction: rt.alerted }),
           payload: { type: 'not-confirmed', symbol, timeframe: tf, direction: rt.alerted, candleStart: rt.candleStart, spreadPct: spreadAt(check.candles, rt.candleStart) ?? spreadPct(res.state.emaFast, res.state.emaSlow), marginPct: margin },
@@ -994,7 +1056,17 @@ export class Engine {
       for (const m of messages) this.enqueueAlert(m.id, m.payload, m.eventAt, now);
     });
     this.series.set(key, next);
+    this.chop.set(key, chop);
     if (!prior) this.print(`${symbol} ${tf}: baseline ${res.state.side ?? 'no side yet'} from ${check.candles.length} candles`);
+    // Forecast bookkeeping runs after the alerts are safely stored, in its own transaction: it can never hold them up.
+    if (s.forecast.enabled && this.role === 'active') {
+      try {
+        this.store.transaction(() => this.forecast.recordClose(symbol, tf, check.candles, prior ? closeCrosses : [], margin, chop, now));
+        if (prior && closeCrosses.length) this.scheduleForecast(now + 1500);
+      } catch (err) {
+        this.fault('forecast close', err);
+      }
+    }
   }
 
   private seriesProblem(key: string, symbol: string, tf: Timeframe, check: Extract<SeriesCheck, { ok: false }>): void {
@@ -1050,12 +1122,21 @@ export class Engine {
       if (action.kind === 'none') continue;
       const now = this.now();
       let message: { id: string; payload: AlertPayload } | null = null;
-      if (action.kind === 'alert') {
+      // Choppy label and Hide choppy alerts (owner-approved, 2026-12-22), from the last close's reading.
+      const chop = this.chop.get(key) ?? null;
+      const hide = s.forecast.hideChoppy && chop?.choppy === true;
+      if (action.kind === 'alert' && hide) {
+        this.count('alerts_hidden_choppy');
+      } else if (action.kind === 'alert') {
         message = {
           id: await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: candle.candleStart, direction: action.direction }),
-          payload: { type: 'realtime', symbol, timeframe: tf, direction: action.direction, candleStart: candle.candleStart, price, spreadPct: action.spreadPct, marginPct: margin, ctx: this.tickerContext(symbol) }
+          payload: { type: 'realtime', symbol, timeframe: tf, direction: action.direction, candleStart: candle.candleStart, price, spreadPct: action.spreadPct, marginPct: margin, ctx: this.tickerContext(symbol), ...(chop?.choppy ? { chop } : {}) }
         };
-      } else if (s.realtime.cancelNotes) {
+        if (s.forecast.enabled && s.forecast.realtime && this.role === 'active') {
+          this.realtimeForecastJobs.push({ alertId: message.id, symbol, tf, direction: action.direction, price });
+          this.scheduleForecast(now + 1500);
+        }
+      } else if (s.realtime.cancelNotes && (!s.forecast.hideChoppy || this.store.hasMessage(await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: candle.candleStart, direction: action.direction })))) {
         message = {
           id: await alertId({ kind: 'realtime-cancel', symbol, timeframe: tf, candleStart: candle.candleStart, direction: action.direction }),
           payload: { type: 'realtime-cancel', symbol, timeframe: tf, direction: action.direction, candleStart: candle.candleStart, price, spreadPct: action.spreadPct }
@@ -1098,6 +1179,83 @@ export class Engine {
     if (!this.store.enqueue({ id, kind: 'alert', payload: JSON.stringify(payload), eventAt, status }, now)) return;
     this.count(status === 'pending' ? `alerts_${payload.type.replace('-', '_')}` : 'alerts_suppressed');
     if (status === 'pending') this.scheduleDelivery(now);
+  }
+
+  /**
+   * A forecast as a reply to its alert (owner-approved, 2026-12-22). Same status as the alert (held back while paused
+   * or on standby); the outbox sends it once the alert itself has gone out.
+   */
+  private enqueueForecastNote(alertKey: string, html: string, now: number): boolean {
+    const status = this.alertStatus(now);
+    const added = this.store.enqueue({ id: `note:forecast:${alertKey}`, kind: 'note', payload: JSON.stringify({ type: 'note', html, replyTo: alertKey }), eventAt: now, status }, now);
+    if (added) this.count(status === 'pending' ? 'forecasts_queued' : 'forecasts_held_back');
+    if (added && status === 'pending') this.scheduleDelivery(now);
+    return added && status === 'pending';
+  }
+
+  /** Forecasts for the crosses of the last closes (and realtime alerts if that is on). True when one was queued. */
+  /** Up to `max` pieces of forecast work. True when a note was queued, or when there was work at all. */
+  private async makeForecasts(now: number, max: number): Promise<boolean> {
+    const s = this.store.settings();
+    if (this.role !== 'active' || !s.forecast.enabled) return false;
+    if (!this.realtimeForecastJobs.length && !this.forecast.hasWork(now)) return false;
+    const jobs = this.realtimeForecastJobs.splice(0, max);
+    let queued = false;
+    try {
+      const made = jobs.length ? [] : this.forecast.makeForecasts(s, now, max).filter(n => !n.hidden);
+      const notes: { key: string; html: string }[] = [];
+      for (const n of made) {
+        // The alert's own ID: the forecast replies to that message.
+        notes.push({ key: await alertId({ kind: 'confirmed', symbol: n.symbol, timeframe: n.timeframe, candleStart: n.candleStart, direction: n.direction }), html: n.html });
+      }
+      if (notes.length) {
+        this.store.transaction(() => {
+          for (const n of notes) if (this.enqueueForecastNote(n.key, n.html, now)) queued = true;
+        });
+      }
+      for (const j of jobs) {
+        const html = this.forecast.realtimeForecast(j.symbol, j.tf, j.direction, j.price, s, this.chop.get(seriesKey(j.symbol, j.tf)) ?? null, now);
+        if (html && this.enqueueForecastNote(j.alertId, html, now)) queued = true;
+      }
+    } catch (err) {
+      this.fault('forecast', err);
+    }
+    return queued || true;
+  }
+
+  /** History download, replay, scoring and model tests, in the calls this minute has left. */
+  private async forecastStep(now: number, budget: Budget): Promise<void> {
+    const s = this.store.settings();
+    if (this.role !== 'active' || !s.forecast.enabled || now < this.restBackoffUntil) return;
+    const docker = this.host.callBudget === Number.POSITIVE_INFINITY;
+    const maxCalls = docker ? FORECAST_DOCKER_CALLS : Math.min(4, Math.max(0, budget.remaining() - RESERVE_CALLS));
+    try {
+      const r = await this.forecast.step(this.delta(budget), this.watchedTimeframes(), s, now, maxCalls, docker ? 20 : 1);
+      if (r.calls) this.count('forecast_calls', r.calls);
+    } catch (err) {
+      this.fault('forecast step', err);
+    }
+  }
+
+  private watchedTimeframes(): Map<string, Timeframe[]> {
+    const m = new Map<string, Timeframe[]>();
+    for (const w of this.watch) if (w.status === 'active' && w.timeframes.length) m.set(w.symbol, [...w.timeframes]);
+    return m;
+  }
+
+  /** For the Forecast models control panel. */
+  forecastPanel(): { settings: UserSettings['forecast']; models: ModelStatus[]; now: number } {
+    const s = this.store.settings();
+    return { settings: s.forecast, models: this.forecast.status(this.watchedTimeframes(), s, this.now()), now: this.now() };
+  }
+
+  /** Turns one coin-timeframe model on or off (control panel). */
+  setForecastModel(symbol: string, tf: Timeframe, on: boolean, actor: string): { ok: true } | { ok: false; errors: string[] } {
+    const key = modelKey(symbol, tf);
+    return this.updateSettings(`forecast model ${key} ${on ? 'on' : 'off'}`, actor, st => ({
+      ...st,
+      forecast: { ...st.forecast, disabled: on ? st.forecast.disabled.filter(k => k !== key) : [...st.forecast.disabled, key] }
+    }));
   }
 
   private enqueueNote(key: string, html: string, now: number): void {
@@ -1215,9 +1373,23 @@ export class Engine {
     }
     this.flushCounters(now);
     const since = Number(this.store.getMeta('stats_since') ?? this.startedAt);
+    // Forecast results (owner-approved, 2026-12-22): one line in the report, and the file as a reply to it.
+    let fc: { summary: string; csv: string; rows: number } | null = null;
+    try {
+      fc = this.forecast.dailyCsv(since, now, s.monitoring.timeZone);
+    } catch (err) {
+      this.fault('forecast report', err);
+    }
     this.store.transaction(() => {
       const stats = this.store.takeStats();
-      this.enqueueNote(`daily:${local.date}`, renderDailyReport(this.status(), stats, now - since, now), now);
+      const hidden = stats.alerts_hidden_choppy ?? 0;
+      const line = fc && (s.forecast.enabled || fc.rows > 0 || hidden > 0) ? `🔮 ${fc.summary}${hidden ? ` · ${hidden.toLocaleString('en-US')} choppy alert${hidden === 1 ? '' : 's'} hidden` : ''}` : null;
+      this.enqueueNote(`daily:${local.date}`, renderDailyReport(this.status(), stats, now - since, now, line), now);
+      if (fc && fc.rows > 0) {
+        const status = this.role === 'active' && this.env ? 'pending' : 'suppressed';
+        const payload = { type: 'note', html: `🔮 Forecast results since the last report: ${fc.rows} checked`, replyTo: `note:daily:${local.date}`, document: { filename: `forecasts-${local.date}.csv`, content: fc.csv, mimeType: 'text/csv' } };
+        this.store.enqueue({ id: `note:daily-forecasts:${local.date}`, kind: 'note', payload: JSON.stringify(payload), eventAt: now, status }, now);
+      }
       this.store.setMeta('daily_report_date', local.date);
       this.store.setMeta('stats_since', String(now));
     });
@@ -1271,6 +1443,14 @@ export class Engine {
     if (now - this.prunedAt >= PRUNE_EVERY_MS) {
       this.store.prune(now);
       this.prunedAt = now;
+    }
+    if (now - this.forecastPrunedAt >= 24 * 60 * MINUTE_MS) {
+      this.forecastPrunedAt = now;
+      try {
+        this.forecast.prune(now);
+      } catch (err) {
+        this.fault('forecast prune', err);
+      }
     }
   }
 
@@ -1355,6 +1535,15 @@ export class Engine {
 }
 
 /** EMA 9/15 gap at one candle of a closed series (for the NOT CONFIRMED message after a catch-up). */
+/** Choppy reading for the alert label; a failure here must never stop an alert, so it just gives no label. */
+function safeChop(candles: readonly Candle[], marginPct: number): ChopInfo | null {
+  try {
+    return chopInfo(candles, PAIR, marginPct);
+  } catch {
+    return null;
+  }
+}
+
 function spreadAt(candles: readonly Candle[], start: number): number | null {
   const i = candles.findIndex(c => c.start === start);
   if (i < PAIR.slow - 1) return null;

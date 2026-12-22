@@ -65,9 +65,14 @@ was removed; v2's forecast work lives in `core/forecast`.
 
 ## Forecast (in development)
 
-A per-coin forecast for CONFIRMED crosses is being built: how far the move runs before the opposite cross, how far it
-moves within a fixed window, and how long it lasts, learned from each coin's own past crosses on Delta. It is not
-connected to alerts yet and changes no alert. Requirements and phases: issue #4.
+A per-coin forecast for CONFIRMED crosses: how far the move runs before the opposite cross, how far it moves within
+a fixed window, and how long it lasts, learned from each coin's own past crosses on Delta (nearest neighbours, with
+all coins as a fallback for new coins). Off by default: turn it on in Settings > Forecast. Then each coin and
+timeframe you watch downloads its history in the background, each CONFIRMED alert gets its forecast as a reply,
+every finished run is measured and its forecast scored automatically, and the 09:00 report carries a summary line
+with the day's results as a CSV reply. Choppy-market alerts get a ⚠️ line, or are hidden with Settings > Hide choppy.
+The Forecast models panel (a mini app from Settings) shows each model's progress and confidence and switches models
+on or off. Code in `core/forecast`; requirements: issue #4; settings: docs/SETTINGS_REFERENCE.md.
 
 ## Security
 

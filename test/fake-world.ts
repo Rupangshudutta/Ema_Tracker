@@ -80,8 +80,9 @@ export class FakeWorld {
         if (!coin || !TIMEFRAMES.includes(tf)) return json({ success: true, result: [] });
         const interval = TIMEFRAME_MS[tf];
         const start = Number(u.searchParams.get('start')) * 1000;
+        const end = Math.min(this.now, Number(u.searchParams.get('end') ?? Number.POSITIVE_INFINITY) * 1000);
         const result = [];
-        for (let s = Math.ceil(start / interval) * interval; s <= this.now; s += interval) {
+        for (let s = Math.ceil(start / interval) * interval; s <= end; s += interval) {
           const closeAt = Math.min(s + interval - 1, this.now);
           const close = coin.price(closeAt);
           result.push({ time: s / 1000, open: close, high: close, low: close, close, volume: 10 });
@@ -93,13 +94,17 @@ export class FakeWorld {
     if (url.startsWith('https://api.telegram.org/')) {
       if (this.telegramDown) throw new TypeError('network down');
       const method = url.split('/').pop()!;
-      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      const raw = init?.body;
+      const body: Record<string, unknown> =
+        raw instanceof FormData ? Object.fromEntries([...(raw as unknown as Iterable<[string, FormDataEntryValue]>)].map(([k, v]) => [k, typeof v === 'string' ? v : `[file ${v instanceof File ? v.name : 'blob'}]`])) : raw ? (JSON.parse(String(raw)) as Record<string, unknown>) : {};
       this.telegram.push({ method, body });
       switch (method) {
         case 'getWebhookInfo': return json({ ok: true, result: { url: this.webhookUrl } });
         case 'setWebhook': this.webhookUrl = String(body.url); return json({ ok: true, result: true });
         case 'deleteWebhook': this.webhookUrl = ''; return json({ ok: true, result: true });
-        case 'sendMessage': return json({ ok: true, result: { message_id: this.messageId++ } });
+        case 'sendMessage':
+        case 'sendDocument':
+          return json({ ok: true, result: { message_id: this.messageId++ } });
         default: return json({ ok: true, result: true });
       }
     }

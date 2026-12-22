@@ -84,10 +84,35 @@ export function neighbourWeights(history: readonly LabeledEvent[], x: Features, 
   const n = history.length;
   if (!n) return { weights: [], k: 0 };
   const k = Math.min(n, Math.max(cfg.kMin, Math.min(cfg.kMax, Math.round(Math.sqrt(n)))));
-  const s = fitScaler(history, cfg.features);
-  const order = history.map((e, i) => ({ i, d: distance(s, cfg.features, x, e.features), t: e.candleStart })).sort((a, b) => a.d - b.d || b.t - a.t);
+  const s = scalerFor(history, cfg.features);
+  // Distances with plain arrays (this runs inside a 10 ms CPU budget on the free plan).
+  const m = cfg.features.length;
+  const med = cfg.features.map(f => s.median[f]!);
+  const iqr = cfg.features.map(f => s.iqr[f]!);
+  const sc = (j: number, v: number): number => (!Number.isFinite(v) || !Number.isFinite(iqr[j]!) || iqr[j]! <= 0 ? 0 : Math.max(-5, Math.min(5, (v - med[j]!) / iqr[j]!)));
+  const xs = cfg.features.map((f, j) => sc(j, x[f]));
+  const d = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    const f = history[i]!.features;
+    let sum = 0;
+    for (let j = 0; j < m; j++) sum += Math.abs(xs[j]! - sc(j, f[cfg.features[j]!]));
+    d[i] = m ? sum / m : 0;
+  }
+  // The k nearest (ties: the newer first), by selection: k is at most 40.
+  const best: number[] = [];
+  const before = (a: number, b: number): boolean => d[a]! < d[b]! || (d[a] === d[b] && history[a]!.candleStart > history[b]!.candleStart);
+  for (let i = 0; i < n; i++) {
+    if (best.length === k && !before(i, best[k - 1]!)) continue;
+    let pos = best.length === k ? k - 1 : best.length;
+    if (best.length < k) best.push(i);
+    while (pos > 0 && before(i, best[pos - 1]!)) {
+      best[pos] = best[pos - 1]!;
+      pos--;
+    }
+    best[pos] = i;
+  }
   const w = new Array<number>(n).fill(0.5 / n);
-  for (let r = 0; r < k; r++) w[order[r]!.i]! += 0.5 / k;
+  for (const i of best) w[i]! += 0.5 / k;
   const dayMs = 86_400_000;
   let total = 0;
   for (let i = 0; i < n; i++) {
@@ -95,20 +120,50 @@ export function neighbourWeights(history: readonly LabeledEvent[], x: Features, 
     w[i] = w[i]! * 0.5 ** (ageDays / cfg.halfLifeDays);
     total += w[i]!;
   }
-  return { weights: w.map(v => v / total), k };
+  for (let i = 0; i < n; i++) w[i] = w[i]! / total;
+  return { weights: w, k };
+}
+
+/** The scaler of a history list, kept while the same list is reused (forecasts read cached lists). */
+const scalers = new WeakMap<readonly LabeledEvent[], { features: readonly FeatureName[]; scaler: Scaler }>();
+function scalerFor(history: readonly LabeledEvent[], features: readonly FeatureName[]): Scaler {
+  const hit = scalers.get(history);
+  if (hit && hit.features === features) return hit.scaler;
+  const scaler = fitScaler(history, features);
+  scalers.set(history, { features, scaler });
+  return scaler;
 }
 
 /** Weighted quantile: the first value whose cumulative weight reaches q. */
 export function weightedQuantile(values: readonly number[], weights: readonly number[], q: number): number {
-  const idx = values.map((_, i) => i).filter(i => Number.isFinite(values[i]!) && weights[i]! > 0).sort((a, b) => values[a]! - values[b]!);
-  if (!idx.length) return Number.NaN;
-  const total = idx.reduce((s, i) => s + weights[i]!, 0);
+  return weightedQuantiles(values, weights, [q])[0]!;
+}
+
+/** Several weighted quantiles (ascending qs) from one sort. */
+export function weightedQuantiles(values: readonly number[], weights: readonly number[], qs: readonly number[]): number[] {
+  const idx: number[] = [];
+  let total = 0;
+  for (let i = 0; i < values.length; i++) {
+    if (Number.isFinite(values[i]!) && weights[i]! > 0) {
+      idx.push(i);
+      total += weights[i]!;
+    }
+  }
+  if (!idx.length) return qs.map(() => Number.NaN);
+  idx.sort((a, b) => values[a]! - values[b]!);
+  const out: number[] = [];
   let acc = 0;
+  let qi = 0;
   for (const i of idx) {
     acc += weights[i]! / total;
-    if (acc >= q - 1e-12) return values[i]!;
+    while (qi < qs.length && acc >= qs[qi]! - 1e-12) {
+      out.push(values[i]!);
+      qi++;
+    }
+    if (qi === qs.length) break;
   }
-  return values[idx[idx.length - 1]!]!;
+  while (out.length < qs.length) out.push(values[idx[idx.length - 1]!]!);
+  return out;
 }
 
 interface Sample {
@@ -142,7 +197,10 @@ export function forecast(own: readonly LabeledEvent[], pooled: readonly LabeledE
   const atrNow = x.atr_pct;
   const w = samples.map(s => s.w);
   const inAtr = (pick: (l: EventLabels) => number): number[] => samples.map(s => (pick(s.e.labels) / s.e.features.atr_pct) * atrNow);
-  const range = (values: number[]): Range => ({ p25: weightedQuantile(values, w, 0.25), p50: weightedQuantile(values, w, 0.5), p75: weightedQuantile(values, w, 0.75) });
+  const range = (values: number[]): Range => {
+    const [p25, p50, p75] = weightedQuantiles(values, w, [0.25, 0.5, 0.75]) as [number, number, number];
+    return { p25, p50, p75 };
+  };
   const maxRun = inAtr(l => l.mfePct);
   const reach = (level: number): number => samples.reduce((acc, s, i) => acc + (maxRun[i]! >= level ? s.w : 0), 0) / w.reduce((a, b) => a + b, 0);
   return {

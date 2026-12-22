@@ -109,6 +109,8 @@ export interface UserSettings {
      * SYSTEM.coins.autoRemoveAfterMinutes is removed, and joins again by itself when it is back above the filter.
      */
     removal: RemovalMode;
+    /** Coins above the volume filter join the watchlist by themselves (Settings > Auto add; owner's toggle, 2026-12-22). */
+    autoAdd: boolean;
   };
   signal: {
     /** How far EMA 9 must pass EMA 15, in percent, for every coin, timeframe and alert type. */
@@ -128,15 +130,38 @@ export interface UserSettings {
     /** IANA time zone for the daily report. */
     timeZone: string;
   };
+  /** The forecast feature (issue #4). Everything is off until the owner turns Forecast on. */
+  forecast: ForecastSettings;
 }
 
+export interface ForecastSettings {
+  /** On: backfill history, train and forecast for every watched coin and timeframe. Off: all forecast work stops. */
+  enabled: boolean;
+  /** Choppy-market alerts (confirmed and realtime) are not sent; they are still recorded and scored. */
+  hideChoppy: boolean;
+  /** Also forecast realtime alerts (off: CONFIRMED alerts only). */
+  realtime: boolean;
+  /** Fixed-window length in bars per timeframe, only where it differs from the default (control panel). */
+  windowBars: Partial<Record<Timeframe, number>>;
+  /** Models switched off in the control panel, as "SYMBOL|timeframe". */
+  disabled: string[];
+}
+
+/** Longest fixed window the control panel accepts, in bars. */
+export const MAX_FORECAST_WINDOW_BARS = 300;
+
+export const DEFAULT_FORECAST_SETTINGS: ForecastSettings = { enabled: false, hideChoppy: false, realtime: false, windowBars: {}, disabled: [] };
+
 export const DEFAULT_USER_SETTINGS: UserSettings = {
-  coins: { volumeThresholdUsd: 10e6, defaultTimeframes: ['15m'], removal: 'manual' },
+  coins: { volumeThresholdUsd: 10e6, defaultTimeframes: ['15m'], removal: 'manual', autoAdd: true },
   signal: { marginPct: 0.05 },
   realtime: { cancelNotes: true },
   delivery: { pausedUntil: null },
-  monitoring: { dailyReportTime: '09:00', timeZone: 'Asia/Kolkata' }
+  monitoring: { dailyReportTime: '09:00', timeZone: 'Asia/Kolkata' },
+  forecast: DEFAULT_FORECAST_SETTINGS
 };
+
+const isDefaultForecast = (f: ForecastSettings): boolean => !f.enabled && !f.hideChoppy && !f.realtime && !Object.keys(f.windowBars).length && !f.disabled.length;
 
 /**
  * Settings as written to the database and sent to the other runtime. coins.removal is left out while it is 'manual'
@@ -144,10 +169,14 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
  * spare not yet rebuilt, then keeps the owner's settings as long as Removal is Manual.
  */
 export function storedSettings(s: UserSettings): Record<string, unknown> {
-  if (s.coins.removal !== 'manual') return { ...s };
+  // The same applies to the forecast settings (2026-12-22): coins.autoAdd is left out while it is on, and the forecast
+  // group while it holds only defaults, so older code keeps working until the owner changes one of them.
   const coins: Partial<UserSettings['coins']> = { ...s.coins };
-  delete coins.removal;
-  return { ...s, coins };
+  if (s.coins.removal === 'manual') delete coins.removal;
+  if (s.coins.autoAdd) delete coins.autoAdd;
+  const out: Record<string, unknown> = { ...s, coins };
+  if (isDefaultForecast(s.forecast)) delete out.forecast;
+  return out;
 }
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; errors: string[] };
@@ -177,11 +206,12 @@ export function validateUserSettings(input: unknown): ValidationResult<UserSetti
   if (!isRecord(input)) return { ok: false, errors: ['settings must be an object'] };
   const errors: string[] = [];
   const known: Record<keyof UserSettings, readonly string[]> = {
-    coins: ['volumeThresholdUsd', 'defaultTimeframes', 'removal'],
+    coins: ['volumeThresholdUsd', 'defaultTimeframes', 'removal', 'autoAdd'],
     signal: ['marginPct'],
     realtime: ['cancelNotes'],
     delivery: ['pausedUntil'],
-    monitoring: ['dailyReportTime', 'timeZone']
+    monitoring: ['dailyReportTime', 'timeZone'],
+    forecast: ['enabled', 'hideChoppy', 'realtime', 'windowBars', 'disabled']
   };
   for (const key of Object.keys(input)) if (!Object.hasOwn(known, key)) errors.push(`unknown group: ${key}`);
   const group = (name: keyof UserSettings): Record<string, unknown> => {
@@ -200,6 +230,7 @@ export function validateUserSettings(input: unknown): ValidationResult<UserSetti
   const realtime = group('realtime');
   const delivery = group('delivery');
   const monitoring = group('monitoring');
+  const forecast = group('forecast');
 
   const volume = canonical(coins.volumeThresholdUsd ?? d.coins.volumeThresholdUsd, VOLUME_OPTIONS_USD);
   if (volume === undefined) errors.push(`coins.volumeThresholdUsd must be one of ${VOLUME_OPTIONS_USD.join(', ')}`);
@@ -230,15 +261,44 @@ export function validateUserSettings(input: unknown): ValidationResult<UserSetti
   const tz = monitoring.timeZone ?? d.monitoring.timeZone;
   if (typeof tz !== 'string' || !validTimeZone(tz)) errors.push('monitoring.timeZone must be an IANA time zone such as Asia/Kolkata');
 
+  const autoAdd = coins.autoAdd ?? d.coins.autoAdd;
+  if (typeof autoAdd !== 'boolean') errors.push('coins.autoAdd must be true or false');
+
+  const fd = d.forecast;
+  const fBool = (name: 'enabled' | 'hideChoppy' | 'realtime'): boolean => {
+    const v = forecast[name] ?? fd[name];
+    if (typeof v !== 'boolean') errors.push(`forecast.${name} must be true or false`);
+    return v === true;
+  };
+  const enabled = fBool('enabled');
+  const hideChoppy = fBool('hideChoppy');
+  const realtimeForecast = fBool('realtime');
+  const windowBars: Partial<Record<Timeframe, number>> = {};
+  const wb = forecast.windowBars ?? {};
+  if (!isRecord(wb)) errors.push('forecast.windowBars must be an object');
+  else {
+    for (const [tf, bars] of Object.entries(wb)) {
+      if (!isTimeframe(tf)) errors.push(`forecast.windowBars: unknown timeframe ${tf}`);
+      else if (!(typeof bars === 'number' && Number.isInteger(bars) && bars >= 1 && bars <= MAX_FORECAST_WINDOW_BARS)) errors.push(`forecast.windowBars.${tf} must be a whole number from 1 to ${MAX_FORECAST_WINDOW_BARS}`);
+      else windowBars[tf] = bars;
+    }
+  }
+  const disabledIn = forecast.disabled ?? [];
+  const disabled = Array.isArray(disabledIn) ? disabledIn : [];
+  if (!Array.isArray(disabledIn) || !disabled.every(k => typeof k === 'string' && /^[A-Z0-9_.-]{1,40}\|(1m|3m|5m|15m|30m|1h|4h)$/.test(k))) {
+    errors.push('forecast.disabled must be a list of "SYMBOL|timeframe" keys');
+  }
+
   if (errors.length) return { ok: false, errors };
   return {
     ok: true,
     value: {
-      coins: { volumeThresholdUsd: volume!, defaultTimeframes: [...(tfList as Timeframe[])].sort((a, b) => TIMEFRAME_MS[a] - TIMEFRAME_MS[b]), removal: removal as RemovalMode },
+      coins: { volumeThresholdUsd: volume!, defaultTimeframes: [...(tfList as Timeframe[])].sort((a, b) => TIMEFRAME_MS[a] - TIMEFRAME_MS[b]), removal: removal as RemovalMode, autoAdd: autoAdd as boolean },
       signal: { marginPct: margin! },
       realtime: { cancelNotes: cancelNotes as boolean },
       delivery: { pausedUntil: pausedUntil as number | null },
-      monitoring: { dailyReportTime: reportTime as string, timeZone: tz as string }
+      monitoring: { dailyReportTime: reportTime as string, timeZone: tz as string },
+      forecast: { enabled, hideChoppy, realtime: realtimeForecast, windowBars, disabled: [...new Set(disabled as string[])].sort() }
     }
   };
 }

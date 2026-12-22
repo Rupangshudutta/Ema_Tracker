@@ -20,7 +20,7 @@ describe('Store schema', () => {
     const store = new Store(db);
     store.migrate();
     store.migrate();
-    assert.equal(store.getMeta('schema_version'), '3');
+    assert.equal(store.getMeta('schema_version'), '4');
     assert.equal(db.all<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'probe_minute'")[0]!.n, 0);
   });
 
@@ -48,7 +48,7 @@ describe('Store schema', () => {
     db.run("INSERT INTO watch (symbol, timeframes, origin, status, below_since, updated_at) VALUES ('BTCUSD', '5m', 'user', 'active', NULL, 1)");
     const reopened = new Store(db);
     reopened.migrate(NOW);
-    assert.equal(reopened.getMeta('schema_version'), '3');
+    assert.equal(reopened.getMeta('schema_version'), '4');
     assert.deepEqual(reopened.watchList().map(w => [w.symbol, w.timeframes, w.lowVolumeSince]), [['BTCUSD', ['5m'], null]]);
     // Code from before this update names its columns, so it still writes to the new table.
     db.run("INSERT INTO watch (symbol, timeframes, origin, status, below_since, updated_at) VALUES ('ETHUSD', '15m', 'auto', 'active', NULL, 2)");
@@ -121,7 +121,7 @@ describe('Store watchlist and signal state', () => {
 
   it('exports and imports the portable state (settings and watchlist)', () => {
     const a = fresh().store;
-    a.saveSettings({ ...DEFAULT_USER_SETTINGS, coins: { volumeThresholdUsd: 20e6, defaultTimeframes: ['5m'], removal: 'auto' } }, 'user:1', 'x', NOW);
+    a.saveSettings({ ...DEFAULT_USER_SETTINGS, coins: { volumeThresholdUsd: 20e6, defaultTimeframes: ['5m'], removal: 'auto', autoAdd: true } }, 'user:1', 'x', NOW);
     a.saveWatch({ symbol: 'ETHUSD', timeframes: ['1h'], origin: 'user', status: 'active', belowSince: null, lowVolumeSince: NOW - 5_000, updatedAt: NOW });
     const b = fresh().store;
     b.saveWatch({ symbol: 'OLDUSD', timeframes: ['15m'], origin: 'auto', status: 'active', belowSince: null, lowVolumeSince: null, updatedAt: NOW });

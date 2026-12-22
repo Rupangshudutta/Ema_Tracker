@@ -49,6 +49,7 @@ Which coins the bot watches.
 | `removedCoins` | Coins you removed; they stay out even while above the filter | none | Any coins | Mini app search | You |
 | `defaultTimeframes` | The timeframe a coin that joins because of its volume starts with (set back to 15m on 2026-10-25 by update 2; one choice since 2026-11-02) | 15m | One of 1m, 3m, 5m, 15m, 30m, 1h | Telegram menu (Settings > New coins) | You |
 | `removal` | What happens to a watched coin whose 24 h volume falls below the filter. **Manual**: it stays until you remove it. **Auto**: after `autoRemoveAfterMinutes` below the filter it is removed (no alerts, live feed closed, a note in the chat) and forgotten, so it joins again by itself on the new-coin timeframe when its volume is back above the filter. Applies to every watched coin, also ones you added. Switching to Auto removes at once the coins already below the filter that long | Manual | Manual, Auto | Telegram menu (Settings > Removal) | You |
+| `autoAdd` | **On**: coins above the volume filter join the watchlist by themselves. **Off**: only coins you add join; coins already watched stay (added 2026-12-22, issue #4) | On | On, Off | Telegram menu (Settings > Auto add) | You |
 | `maxWatchlistCoins` | Most coins on the watchlist at once; extra coins are listed in a note | 16 | Fixed for the free plan | Config file in git | Nobody |
 | `universeRefreshMinutes` | How often the coin list is rebuilt from Delta volumes | 15 | Fixed | Config file in git | Nobody |
 | `notTradingGraceMinutes` | How long Delta must stop trading a watched coin (delisted or halted) before it pauses; it resumes when trading restarts. Volume never pauses a coin | 60 | Fixed | Config file in git | Nobody |
@@ -123,3 +124,18 @@ How you know the bot is healthy.
 | `dailyReportTime` | When the daily I'm-alive report arrives | 09:00 India time | Any time | Telegram menu | You |
 | `healthPingMinutes` | How often the bot calls Healthchecks.io when healthy | 5 | Fixed (set the check to period 5 min, grace 10 min) | Config file in git | Nobody |
 | `degradedAlert` | Instant warning when Delta keeps failing, the feed is stale or alerts are stuck | on | Fixed | Config file in git | Nobody |
+
+## Forecast
+
+The per-coin forecast (issue #4, added 2026-12-22). Everything is off until you turn Forecast on.
+
+| Name | What it does | Default | Allowed values | Where it is set | Who changes it |
+| --- | --- | --- | --- | --- | --- |
+| `forecast.enabled` | **On**: history is downloaded in the background (12 months for 15m and up, 90 days for 1m to 5m), past crosses are replayed and measured, and each CONFIRMED alert gets a forecast as a reply. **Off**: no downloads, training or forecasts; runs being measured are paused | Off | On, Off | Telegram menu (Settings > Forecast) or the Forecast models panel | You |
+| `forecast.hideChoppy` | **On**: CONFIRMED and REALTIME alerts in a choppy market are not sent (they are still stored, learned from and counted in the daily report). **Off**: they are sent with a ⚠️ Market: choppy line | Off | On, Off | Telegram menu (Settings > Hide choppy) or the panel | You |
+| `forecast.realtime` | Also reply to REALTIME alerts with a forecast (rougher, the candle is still open; not scored) | Off | On, Off | Forecast models panel | You |
+| `forecast.windowBars` | Candles after a cross for the "next …" part of the forecast, per timeframe. Changing it measures past runs again | 1m 30, 3m 20, 5m 24, 15m 16, 30m 16, 1h 24, 4h 18 | 1 to 300 per timeframe | Forecast models panel | You |
+| `forecast.disabled` | Models (coin and timeframe) switched off: no forecast and no new history for them | none | Any watched coin and timeframe | Forecast models panel | You |
+| Choppy rule | A cross is choppy when Choppiness Index (14) > 61.8, or 4+ crosses in the last 50 candles, or ADX (14) < 20 | | Fixed | `core/forecast/config.ts` | Nobody |
+| Run cap | Longest run measured before the opposite cross: 1m 240, 3m 200, 5m 200, 15m 96, 30m 96, 1h 72, 4h 60 candles | | Fixed | `core/forecast/config.ts` | Nobody |
+

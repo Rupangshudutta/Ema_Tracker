@@ -38,21 +38,28 @@ export interface WalkForwardResult {
 
 const complete = (e: ForecastEvent): e is LabeledEvent => e.labels !== null;
 
+/** Running sums of a walk-forward test, so it can be run a few events at a time (free plan: 10 ms of CPU a run). */
+export interface WalkForwardSums {
+  tested: number;
+  modelLoss: number;
+  baselineLoss: number;
+  inside: number;
+  brier: number;
+  baselineBrier: number;
+}
+
+export const emptySums = (): WalkForwardSums => ({ tested: 0, modelLoss: 0, baselineLoss: 0, inside: 0, brier: 0, baselineBrier: 0 });
+
+/** Index of the first test event: the last `testShare` of the coin's completed events are tested. */
+export const testStart = (events: number, testShare = 0.25): number => Math.floor(events * (1 - testShare));
+
 /**
- * Tests one coin and side: the last `testShare` of its completed events are forecast in time order, each from the
- * coin's own events (and the pooled events) whose labels completed before that event's candle.
+ * Tests events [from, to) of `mine` (completed events of one coin and side, oldest first). Each is forecast only from
+ * events whose labels were complete before its candle, as a live forecast would be.
  */
-export function walkForward(own: readonly ForecastEvent[], pooled: readonly ForecastEvent[], direction: Direction, cfg: ModelConfig = DEFAULT_MODEL, testShare = 0.25): WalkForwardResult {
-  const mine = own.filter(complete).filter(e => e.direction === direction).sort((a, b) => a.candleStart - b.candleStart);
-  const pool = pooled.filter(complete).filter(e => e.direction === direction);
-  const start = Math.floor(mine.length * (1 - testShare));
-  let modelLoss = 0;
-  let baseLoss = 0;
-  let inside = 0;
-  let brier = 0;
-  let baseBrier = 0;
-  let tested = 0;
-  for (let t = start; t < mine.length; t++) {
+export function evaluateSlice(mine: readonly LabeledEvent[], pool: readonly LabeledEvent[], from: number, to: number, sums: WalkForwardSums, cfg: ModelConfig = DEFAULT_MODEL): WalkForwardSums {
+  const out = { ...sums };
+  for (let t = from; t < Math.min(to, mine.length); t++) {
     const e = mine[t]!;
     const known = (h: LabeledEvent): boolean => h.labels.completeAtStart < e.candleStart;
     const history = mine.filter(known);
@@ -60,31 +67,41 @@ export function walkForward(own: readonly ForecastEvent[], pooled: readonly Fore
     const f = forecast(history, pool.filter(h => known(h) && h.symbol !== e.symbol), e.features, e.candleStart, cfg);
     if (!f) continue;
     const actual = e.labels.mfePct;
-    const base = baselineMaxRun(history);
     const hit = actual >= 1 ? 1 : 0;
     const baseRate = history.filter(h => h.labels.mfePct >= 1).length / history.length;
-    modelLoss += rangeLoss(actual, f.maxRun);
-    baseLoss += rangeLoss(actual, base);
-    inside += actual >= f.maxRun.p25 && actual <= f.maxRun.p75 ? 1 : 0;
-    brier += (f.reach1 - hit) ** 2;
-    baseBrier += (baseRate - hit) ** 2;
-    tested++;
+    out.modelLoss += rangeLoss(actual, f.maxRun);
+    out.baselineLoss += rangeLoss(actual, baselineMaxRun(history));
+    out.inside += actual >= f.maxRun.p25 && actual <= f.maxRun.p75 ? 1 : 0;
+    out.brier += (f.reach1 - hit) ** 2;
+    out.baselineBrier += (baseRate - hit) ** 2;
+    out.tested++;
   }
-  const div = (a: number): number => (tested ? a / tested : Number.NaN);
+  return out;
+}
+
+export function summarise(direction: Direction, events: number, s: WalkForwardSums): WalkForwardResult {
+  const div = (a: number): number => (s.tested ? a / s.tested : Number.NaN);
   const res: WalkForwardResult = {
     direction,
-    events: mine.length,
-    tested,
-    modelLoss: div(modelLoss),
-    baselineLoss: div(baseLoss),
-    improvement: tested && baseLoss > 0 ? 1 - modelLoss / baseLoss : Number.NaN,
-    coverage: div(inside),
-    brier1: div(brier),
-    baselineBrier1: div(baseBrier),
+    events,
+    tested: s.tested,
+    modelLoss: div(s.modelLoss),
+    baselineLoss: div(s.baselineLoss),
+    improvement: s.tested && s.baselineLoss > 0 ? 1 - s.modelLoss / s.baselineLoss : Number.NaN,
+    coverage: div(s.inside),
+    brier1: div(s.brier),
+    baselineBrier1: div(s.baselineBrier),
     confidence: 'low'
   };
   res.confidence = confidenceOf(res);
   return res;
+}
+
+/** The whole test in one go (scripts and tests; the engine runs it in slices). */
+export function walkForward(own: readonly ForecastEvent[], pooled: readonly ForecastEvent[], direction: Direction, cfg: ModelConfig = DEFAULT_MODEL, testShare = 0.25): WalkForwardResult {
+  const mine = own.filter(complete).filter(e => e.direction === direction).sort((a, b) => a.candleStart - b.candleStart);
+  const pool = pooled.filter(complete).filter(e => e.direction === direction);
+  return summarise(direction, mine.length, evaluateSlice(mine, pool, testStart(mine.length, testShare), mine.length, emptySums(), cfg));
 }
 
 /**

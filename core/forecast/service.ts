@@ -1,0 +1,713 @@
+// The forecast job inside the engine (issue #4). It never sends alerts itself and never delays them:
+//   - at a candle close the engine hands it the closed candles and the confirmed crosses (recordClose)
+//   - after the alerts have gone out it makes the forecasts for those crosses (makeForecasts)
+//   - every minute, in the calls left over, it loads history, replays old crosses, measures finished runs, scores
+//     forecasts and tests each model (step)
+// Everything is stored in the fc_* tables, so a restart carries on where it stopped.
+import { TIMEFRAME_MS, type Timeframe, type UserSettings } from '../config/settings.ts';
+import type { Candle } from '../domain/candles.ts';
+import type { Direction, EmaPair } from '../domain/signal.ts';
+import type { DeltaClient } from '../exchange/delta.ts';
+import { DEFAULT_MODEL, FEATURE_WARMUP_BARS, FORECAST_RULES, type Features } from './config.ts';
+import { buildEvents } from './dataset.ts';
+import { eventId, ForecastDb, type SeriesRow, type StoredEvent, type StoredLabels } from './db.ts';
+import { confidenceOf, emptySums, evaluateSlice, rangeLoss, summarise, testStart, type Confidence, type WalkForwardResult, type WalkForwardSums } from './evaluate.ts';
+import { contiguousSegments, labelCross, replayCrosses } from './events.ts';
+import { featuresAt, isChoppy, seriesIndicators } from './features.ts';
+import { forecast, type Forecast, type LabeledEvent } from './model.ts';
+import { csvRow, renderForecast, type ChopInfo } from './render.ts';
+
+const DAY_MS = 86_400_000;
+/** Market-wide feature: BTC on the same timeframe. */
+export const BTC_SYMBOL = 'BTCUSD';
+/** Candles kept around a cross to compute its features (EMA 200 and the 100-bar ranks need ~250). */
+const FEATURE_CANDLES = 320;
+const PAGE = 1998;
+/** Replay works through this many candles of history per slice. */
+const REPLAY_SLICE = 1500;
+/** Own events used for a forecast (newest), and pooled events from other coins. */
+const OWN_LIMIT = 800;
+const POOL_LIMIT = 300;
+/** Events tested per evaluation slice, at most this many per side, and how often a model is tested again. */
+const EVAL_SLICE = 1;
+const EVAL_MAX_TESTS = 150;
+const EVAL_EVERY_MS = 7 * DAY_MS;
+/** Loaded event lists are reused for this long (a forecast does not need the run that finished a minute ago). */
+const CACHE_MS = 15 * 60_000;
+/** Candle history of coins that have not been watched for this long is deleted (their events stay). */
+const PRUNE_AFTER_MS = 180 * DAY_MS;
+/** Live crosses older than this get no forecast any more (the alert is long gone). */
+const FORECAST_WITHIN_MS = 30 * 60_000;
+
+export const modelKey = (symbol: string, tf: Timeframe): string => `${symbol}|${tf}`;
+export const windowBarsFor = (s: UserSettings, tf: Timeframe): number => s.forecast.windowBars[tf] ?? FORECAST_RULES[tf].windowBars;
+
+export interface CloseCross {
+  candleStart: number;
+  direction: Direction;
+  close: number;
+  /** The alert was not sent (Hide choppy alerts). The cross is still learned from and its forecast still scored. */
+  hidden: boolean;
+}
+
+export interface ForecastNote {
+  eventId: string;
+  symbol: string;
+  timeframe: Timeframe;
+  direction: Direction;
+  candleStart: number;
+  hidden: boolean;
+  html: string;
+}
+
+interface SideEval {
+  /** Next test index, and how many completed events the test was started with. */
+  next: number;
+  total: number;
+  sums: WalkForwardSums;
+  result: WalkForwardResult | null;
+}
+
+interface EvalState {
+  startedAt: number;
+  margin: number;
+  up: SideEval | null;
+  down: SideEval | null;
+  /** The last finished test of each side (kept while a new one runs). */
+  last: { up: WalkForwardResult | null; down: WalkForwardResult | null };
+}
+
+export interface ModelStatus {
+  symbol: string;
+  timeframe: Timeframe;
+  watched: boolean;
+  on: boolean;
+  /** 0 to 1: history loaded, crosses replayed, test done. */
+  history: number;
+  replay: number;
+  tested: number;
+  stage: 'waiting' | 'loading history' | 'replaying' | 'testing' | 'ready';
+  candles: number;
+  events: { up: number; down: number; open: number };
+  confidence: { up: Confidence | null; down: Confidence | null };
+  coverage: number | null;
+  improvement: number | null;
+  recent: { n: number; inside: number };
+  lastForecastAt: number | null;
+  windowBars: number;
+}
+
+export interface StepReport {
+  calls: number;
+  labelled: number;
+  pages: number;
+  replayed: number;
+  tested: number;
+}
+
+/** Choppy-market reading at the newest closed candle (always computed, cheap). */
+export function chopInfo(candles: readonly Candle[], pair: EmaPair, marginPct: number): ChopInfo | null {
+  if (candles.length < 60) return null;
+  const ind = seriesIndicators(candles);
+  const i = candles.length - 1;
+  const crosses = replayCrosses(candles, pair, marginPct).filter(c => c.index > i - 50 && c.index < i).length;
+  const chop = ind.chop[i]!;
+  const adx = ind.adx[i]!;
+  if (!Number.isFinite(chop) && !Number.isFinite(adx)) return null;
+  return { choppy: isChoppy({ chop_14: chop, crosses_50: crosses, adx_14: adx }), chop, adx, crosses50: crosses };
+}
+
+const parseEval = (json: string | null): EvalState | null => {
+  if (!json) return null;
+  try {
+    return JSON.parse(json) as EvalState;
+  } catch {
+    return null;
+  }
+};
+
+const closedOnly = (candles: readonly Candle[], tf: Timeframe, now: number): Candle[] => candles.filter(c => Number.isFinite(c.start) && c.close > 0 && c.start + TIMEFRAME_MS[tf] <= now);
+
+export class ForecastService {
+  readonly db: ForecastDb;
+  private readonly pair: EmaPair;
+  private readonly print: (line: string) => void;
+  /** Rotates the heavy work between series so each gets its turn. */
+  private cursor = 0;
+  /** Crosses of the last closes, waiting for their features (worked off one per run, after the alerts). */
+  private pending: { symbol: string; tf: Timeframe; cross: CloseCross; marginPct: number; chop: ChopInfo | null }[] = [];
+  /** Event lists for forecasts and tests, so each run reads the database little (free plan: 10 ms of CPU a run). */
+  private cache = new Map<string, { at: number; events: LabeledEvent[] }>();
+  /** Fixed windows the stored labels were last checked against (JSON), so a change is worked off once. */
+  private windowsChecked: string | null = null;
+  /** Last top-up of each series that gets no live candles (at most one per candle). */
+  private toppedAt = new Map<string, number>();
+
+  constructor(db: ForecastDb, pair: EmaPair, print: (line: string) => void = () => {}) {
+    this.db = db;
+    this.pair = pair;
+    this.print = print;
+  }
+
+  // ================================================================ at a candle close (same run as the alerts)
+
+  /** Stores the closed candles and the crosses of this close. Cheap: no forecast is made here. */
+  recordClose(symbol: string, tf: Timeframe, candles: readonly Candle[], crosses: readonly CloseCross[], marginPct: number, chop: ChopInfo | null, now: number): void {
+    const closed = closedOnly(candles, tf, now);
+    if (!closed.length) return;
+    this.db.putCandles(symbol, tf, closed, now);
+    const row = this.seriesRow(symbol, tf, now);
+    const interval = TIMEFRAME_MS[tf];
+    if (row.lastStart !== null && row.lastStart < closed[0]!.start - interval) {
+      // Watched again after a break: keep the old history and load only the gap (backfill stops at the old end).
+      row.backfillFrom = row.lastStart;
+      row.backfillDone = false;
+      row.firstStart = closed[0]!.start;
+      row.lastStart = closed[0]!.start;
+    }
+    row.firstStart = Math.min(row.firstStart ?? closed[0]!.start, closed[0]!.start);
+    row.lastStart = Math.max(row.lastStart ?? 0, closed[closed.length - 1]!.start);
+    row.lastWatched = now;
+    this.db.saveSeries(row, now);
+    for (const c of crosses) this.pending.push({ symbol, tf, cross: c, marginPct, chop });
+  }
+
+  /** True while crosses wait for their features or forecasts (the engine then asks for another run soon). */
+  hasWork(now: number): boolean {
+    return this.pending.length > 0 || this.db.unforecastedLive(now - FORECAST_WITHIN_MS, 1).length > 0;
+  }
+
+  private insertLiveEvent(symbol: string, tf: Timeframe, c: CloseCross, marginPct: number, chop: ChopInfo | null, now: number): void {
+    const f = this.featuresAt(symbol, tf, c.candleStart, c.direction, marginPct);
+    if (!f) return; // not enough history yet; the replay finds this cross later from stored candles
+    this.db.insertEvent(
+      {
+        id: eventId(symbol, tf, c.candleStart, c.direction),
+        symbol,
+        timeframe: tf,
+        direction: c.direction,
+        candleStart: c.candleStart,
+        entry: c.close,
+        features: f,
+        labels: null,
+        marginPct,
+        source: 'live',
+        hidden: c.hidden,
+        choppy: chop?.choppy ?? isChoppy(f),
+        status: 'open'
+      },
+      now
+    );
+  }
+
+  /** Features of a cross from stored candles, or null when fewer than the warm-up are stored. */
+  private featuresAt(symbol: string, tf: Timeframe, candleStart: number, direction: Direction, marginPct: number): Features | null {
+    const candles = this.db.lastCandles(symbol, tf, FEATURE_CANDLES, candleStart);
+    const seg = contiguousSegments(candles, TIMEFRAME_MS[tf]).at(-1) ?? [];
+    const i = seg.length - 1;
+    if (i < FEATURE_WARMUP_BARS || seg[i]!.start !== candleStart) return null;
+    const crosses = replayCrosses(seg, this.pair, marginPct);
+    const prev = this.db.previousEvent(symbol, tf, candleStart, marginPct);
+    const interval = TIMEFRAME_MS[tf];
+    const prevRunMfe = prev?.labels && prev.candleStart + prev.labels.runBars * interval <= candleStart ? prev.labels.mfePct : Number.NaN;
+    return featuresAt(seriesIndicators(seg), i, direction, { crossIndices: crosses.map(c => c.index), prevRunMfe, btcRet20: this.btcRet20(tf, candleStart) });
+  }
+
+  /** BTC move over the last 20 bars at `start` (closes up to two bars stale are accepted for live crosses). */
+  private btcRet20(tf: Timeframe, start: number): number {
+    const interval = TIMEFRAME_MS[tf];
+    const btc = this.db.candles(BTC_SYMBOL, tf, start - 23 * interval, start);
+    const at = (t: number): number | undefined => {
+      for (let k = btc.length - 1; k >= 0; k--) if (btc[k]!.start <= t && btc[k]!.start >= t - 2 * interval) return btc[k]!.close;
+      return undefined;
+    };
+    const now = at(start);
+    const then = at(start - 20 * interval);
+    return now && then ? (now / then - 1) * 100 : Number.NaN;
+  }
+
+  // ================================================================ after the alerts went out
+
+  /**
+   * One small piece of forecast work (one run's worth): the features of one waiting cross, or the forecast of one
+   * recorded cross. A forecast is stored (so it is scored later) and returned as a note for the engine to send as a
+   * reply to its alert; a hidden alert gets a stored forecast but the engine sends no note for it.
+   */
+  forecastJob(s: UserSettings, now: number): ForecastNote | null {
+    if (!s.forecast.enabled) {
+      this.pending = [];
+      return null;
+    }
+    const next = this.pending.shift();
+    if (next) {
+      this.insertLiveEvent(next.symbol, next.tf, next.cross, next.marginPct, next.chop, now);
+      return null;
+    }
+    const e = this.db.unforecastedLive(now - FORECAST_WITHIN_MS, 1)[0];
+    if (!e) return null;
+    if (s.forecast.disabled.includes(modelKey(e.symbol, e.timeframe))) {
+      this.db.insertForecast(e.id, 'confirmed', 'off', null, now); // model switched off: marked so it is not retried
+      return null;
+    }
+    // Reading the lists and forecasting go in separate runs when the lists are not in memory yet.
+    if (this.warm(e.symbol, e.timeframe, e.direction, e.marginPct, now)) return null;
+    const made = this.forecastFor(e.symbol, e.timeframe, e.direction, e.features, e.marginPct, now, s);
+    if (!made) {
+      this.db.insertForecast(e.id, 'confirmed', 'none', null, now);
+      return null;
+    }
+    this.db.insertForecast(e.id, 'confirmed', made.confidence, { entry: e.entry, windowBars: made.windowBars, forecast: made.forecast }, now);
+    const chop = { choppy: e.choppy, chop: e.features.chop_14, adx: e.features.adx_14, crosses50: e.features.crosses_50 };
+    return {
+      eventId: e.id,
+      symbol: e.symbol,
+      timeframe: e.timeframe,
+      direction: e.direction,
+      candleStart: e.candleStart,
+      hidden: e.hidden,
+      html: renderForecast({ symbol: e.symbol, timeframe: e.timeframe, direction: e.direction, kind: 'confirmed', entry: e.entry, forecast: made.forecast, windowBars: made.windowBars, capBars: FORECAST_RULES[e.timeframe].capBars, confidence: made.confidence, chop })
+    };
+  }
+
+  /** Works off every waiting job at once (tests, scripts and Docker, where CPU is not limited per run). */
+  makeForecasts(s: UserSettings, now: number, max = 50): ForecastNote[] {
+    const out: ForecastNote[] = [];
+    for (let n = 0; n < max && this.hasWork(now); n++) {
+      const note = this.forecastJob(s, now);
+      if (note) out.push(note);
+    }
+    return out;
+  }
+
+  /**
+   * Forecast for a REALTIME alert (only when the owner turned realtime forecasts on). Uses the features of the last
+   * closed candle, so it is rougher than a confirmed forecast; it is not stored or scored.
+   */
+  realtimeForecast(symbol: string, tf: Timeframe, direction: Direction, price: number, s: UserSettings, chop: ChopInfo | null, now: number): string | null {
+    if (!s.forecast.enabled || !s.forecast.realtime || s.forecast.disabled.includes(modelKey(symbol, tf))) return null;
+    const row = this.db.series(symbol, tf);
+    if (row?.lastStart == null) return null;
+    const f = this.featuresAt(symbol, tf, row.lastStart, direction, s.signal.marginPct);
+    if (!f) return null;
+    const made = this.forecastFor(symbol, tf, direction, f, s.signal.marginPct, now, s);
+    if (!made) return null;
+    return renderForecast({ symbol, timeframe: tf, direction, kind: 'realtime', entry: price, forecast: made.forecast, windowBars: made.windowBars, capBars: FORECAST_RULES[tf].capBars, confidence: made.confidence, chop });
+  }
+
+  private forecastFor(symbol: string, tf: Timeframe, direction: Direction, x: Features, margin: number, now: number, s: UserSettings): { forecast: Forecast; confidence: Confidence; windowBars: number } | null {
+    const own = this.cached(`own|${symbol}|${tf}|${direction}|${margin}`, now, () => this.db.doneEvents(symbol, tf, direction, margin, OWN_LIMIT));
+    const pooled = this.cached(`pool|${symbol}|${tf}|${direction}|${margin}`, now, () => this.db.pooledEvents(tf, direction, margin, symbol, POOL_LIMIT));
+    const f = forecast(own, pooled, x, now, DEFAULT_MODEL);
+    if (!f) return null;
+    return { forecast: f, confidence: this.confidence(symbol, tf, direction), windowBars: windowBarsFor(s, tf) };
+  }
+
+  /** Loads the event lists of one model into memory; true when it had to (that was this run's work). */
+  private warm(symbol: string, tf: Timeframe, direction: Direction, margin: number, now: number): boolean {
+    const keys = [`own|${symbol}|${tf}|${direction}|${margin}`, `pool|${symbol}|${tf}|${direction}|${margin}`];
+    const cold = keys.some(k => {
+      const hit = this.cache.get(k);
+      return !hit || now - hit.at >= CACHE_MS;
+    });
+    if (!cold) return false;
+    this.cached(keys[0]!, now, () => this.db.doneEvents(symbol, tf, direction, margin, OWN_LIMIT));
+    this.cached(keys[1]!, now, () => this.db.pooledEvents(tf, direction, margin, symbol, POOL_LIMIT));
+    return true;
+  }
+
+  private cached(key: string, now: number, load: () => LabeledEvent[]): LabeledEvent[] {
+    const hit = this.cache.get(key);
+    if (hit && now - hit.at < CACHE_MS) return hit.events;
+    const events = load();
+    this.cache.set(key, { at: now, events });
+    return events;
+  }
+
+  private confidence(symbol: string, tf: Timeframe, direction: Direction): Confidence {
+    const ev = parseEval(this.db.series(symbol, tf)?.evalJson ?? null);
+    const r = ev?.last[direction] ?? null;
+    return r ? confidenceOf(r) : 'low';
+  }
+
+  // ================================================================ background work, every minute
+
+  /**
+   * Background work within `maxCalls` Delta calls: finished runs are measured and scored, then `units` small pieces
+   * of the rest (one page of history, one replay slice or one model test each). On Cloudflare's free plan this is
+   * one piece a minute, in a run of its own (10 ms of CPU a run); Docker does more.
+   */
+  async step(client: DeltaClient, watched: ReadonlyMap<string, readonly Timeframe[]>, s: UserSettings, now: number, maxCalls: number, units = 1): Promise<StepReport> {
+    const report: StepReport = { calls: 0, labelled: 0, pages: 0, replayed: 0, tested: 0 };
+    if (!s.forecast.enabled) return report;
+    const margin = s.signal.marginPct;
+
+    // Series rows for everything watched, plus BTC on each watched timeframe (the market feature).
+    const wanted: { symbol: string; tf: Timeframe }[] = [];
+    const tfs = new Set<Timeframe>();
+    for (const [symbol, list] of watched) {
+      for (const tf of list) {
+        tfs.add(tf);
+        if (!s.forecast.disabled.includes(modelKey(symbol, tf))) wanted.push({ symbol, tf });
+      }
+    }
+    for (const tf of tfs) if (!watched.get(BTC_SYMBOL)?.includes(tf)) wanted.push({ symbol: BTC_SYMBOL, tf });
+    const known = new Map(this.db.allSeries().map(r => [modelKey(r.symbol, r.timeframe), r]));
+    const rows: SeriesRow[] = [];
+    for (const w of wanted) {
+      let row = known.get(modelKey(w.symbol, w.tf));
+      if (!row) row = this.seriesRow(w.symbol, w.tf, now);
+      if (row.lastWatched < now - 60 * 60_000) {
+        row.lastWatched = now;
+        this.db.saveSeries(row, now);
+      }
+      rows.push(row);
+    }
+
+    report.labelled = this.labelPass(s, now, 5);
+    if (this.relabelChangedWindows(s)) units--; // a window change is worked off before anything else
+
+    for (let u = 0; u < units; u++) {
+      // 1. History: BTC first (the market feature), then each model.
+      const back = [...rows].sort((a, b) => Number(b.symbol === BTC_SYMBOL) - Number(a.symbol === BTC_SYMBOL)).find(r => !r.backfillDone);
+      if (back && report.calls < maxCalls) {
+        report.calls++;
+        if (await this.backfillPage(client, back, now)) report.pages++;
+        continue;
+      }
+      // BTC (not watched) gets no live candles: it is topped up so live crosses see a current BTC move.
+      const stale = rows.find(r => {
+        const interval = TIMEFRAME_MS[r.timeframe];
+        const key = modelKey(r.symbol, r.timeframe);
+        return r.symbol === BTC_SYMBOL && !(watched.get(BTC_SYMBOL)?.includes(r.timeframe) ?? false) && (r.lastStart ?? 0) < now - 3 * interval && now - (this.toppedAt.get(key) ?? 0) >= interval;
+      });
+      if (stale && report.calls < maxCalls) {
+        report.calls++;
+        this.toppedAt.set(modelKey(stale.symbol, stale.timeframe), now);
+        await this.topUp(client, stale, now);
+        continue;
+      }
+      // 2. Replay old crosses into events, then 3. test the models, taking the series in turn.
+      // BTC is a model too when you watch it; otherwise its rows only feed the market feature.
+      const models = rows.filter(r => r.backfillDone && (r.symbol !== BTC_SYMBOL || (watched.get(BTC_SYMBOL)?.includes(r.timeframe) ?? false)));
+      let worked = false;
+      for (let n = 0; n < models.length && !worked; n++) {
+        if (this.replaySlice(models[(this.cursor + n) % models.length]!, s, now)) {
+          report.replayed++;
+          worked = true;
+        }
+      }
+      for (let n = 0; n < models.length && !worked; n++) {
+        const t = this.evalSlice(models[(this.cursor + n) % models.length]!, margin, now);
+        if (t > 0) {
+          report.tested += t;
+          worked = true;
+        }
+      }
+      this.cursor++;
+      if (!worked) break;
+    }
+    return report;
+  }
+
+  /** Daily: candle history of coins gone for 180 days is deleted, and history older than the depth is trimmed. */
+  prune(now: number): void {
+    this.db.pruneUnwatched(now - PRUNE_AFTER_MS);
+    for (const r of this.db.allSeries()) {
+      const depthFrom = now - (FORECAST_RULES[r.timeframe].depthDays + 30) * DAY_MS;
+      if (r.firstStart !== null && r.firstStart < depthFrom) {
+        this.db.trimBefore(r.symbol, r.timeframe, depthFrom);
+        r.firstStart = this.db.oldestStart(r.symbol, r.timeframe);
+        if (r.replayTo !== null && r.firstStart !== null && r.replayTo < r.firstStart) r.replayTo = r.firstStart;
+        this.db.saveSeries(r, now);
+      }
+    }
+  }
+
+  /** Forecast switched off: open runs are stopped (kept, not used). Switched on: they are measured again. */
+  setEnabled(on: boolean): void {
+    if (on) this.db.reviveStopped();
+    else this.db.stopOpenEvents();
+  }
+
+  private seriesRow(symbol: string, tf: Timeframe, now: number): SeriesRow {
+    const existing = this.db.series(symbol, tf);
+    if (existing) return existing;
+    const row: SeriesRow = { symbol, timeframe: tf, firstStart: null, lastStart: null, backfillFrom: now - FORECAST_RULES[tf].depthDays * DAY_MS, backfillDone: false, replayTo: null, replayMargin: null, evalJson: null, lastWatched: now };
+    this.db.saveSeries(row, now);
+    return row;
+  }
+
+  /** One page of older history; false when the backfill stopped (done or Delta failed). */
+  private async backfillPage(client: DeltaClient, row: SeriesRow, now: number): Promise<boolean> {
+    const interval = TIMEFRAME_MS[row.timeframe];
+    // Re-watched coin: the depth is counted from today, and only the gap before the stored history is loaded.
+    const target = now - FORECAST_RULES[row.timeframe].depthDays * DAY_MS;
+    if (row.backfillFrom === null || row.backfillFrom < target) row.backfillFrom = target;
+    const end = row.firstStart ?? now;
+    const r = await client.candles(row.symbol, row.timeframe, PAGE, end);
+    if (!r.ok) {
+      this.print(`forecast history ${row.symbol} ${row.timeframe}: ${r.error.kind}`);
+      return false;
+    }
+    const page = closedOnly(r.value, row.timeframe, now).filter(c => c.start >= row.backfillFrom!);
+    if (page.length) this.db.putCandles(row.symbol, row.timeframe, page, now);
+    const oldest = page.length ? Math.min(...page.map(c => c.start)) : null;
+    const newest = page.length ? Math.max(...page.map(c => c.start)) : null;
+    if (oldest !== null) row.firstStart = Math.min(row.firstStart ?? oldest, oldest);
+    if (newest !== null) row.lastStart = Math.max(row.lastStart ?? newest, newest);
+    // Done when the depth is reached, or Delta has nothing older (the coin's listing date).
+    if (oldest === null || oldest <= row.backfillFrom + interval || (row.firstStart !== null && end - (row.firstStart ?? end) < interval)) {
+      row.backfillDone = true;
+      row.firstStart = this.db.oldestStart(row.symbol, row.timeframe) ?? row.firstStart; // older history from an earlier watch counts
+    }
+    this.db.saveSeries(row, now);
+    return true;
+  }
+
+  /** Newest candles for a series that gets no live candles (BTC, or a coin with runs still open). */
+  private async topUp(client: DeltaClient, row: SeriesRow, now: number): Promise<void> {
+    const r = await client.candles(row.symbol, row.timeframe, PAGE, now);
+    if (!r.ok) return;
+    const page = closedOnly(r.value, row.timeframe, now);
+    if (!page.length) return;
+    this.db.putCandles(row.symbol, row.timeframe, page, now);
+    row.lastStart = Math.max(row.lastStart ?? 0, ...page.map(c => c.start));
+    row.firstStart = Math.min(row.firstStart ?? row.lastStart, ...page.map(c => c.start));
+    this.db.saveSeries(row, now);
+  }
+
+  /** Replays the next slice of stored history into events; false when there was nothing to replay. */
+  private replaySlice(row: SeriesRow, s: UserSettings, now: number): boolean {
+    const margin = s.signal.marginPct;
+    if (row.firstStart === null || row.lastStart === null) return false;
+    if (row.replayMargin === null || Math.abs(row.replayMargin - margin) > 1e-9) {
+      row.replayMargin = margin;
+      row.replayTo = null;
+    }
+    const interval = TIMEFRAME_MS[row.timeframe];
+    const from = row.replayTo ?? row.firstStart;
+    if (from > row.lastStart) return false;
+    const to = Math.min(row.lastStart, from + (REPLAY_SLICE - 1) * interval);
+    const rules = FORECAST_RULES[row.timeframe];
+    const windowBars = windowBarsFor(s, row.timeframe);
+    // Warm-up before the slice (EMA and ranks) and the run after it (labels), so slice edges change nothing.
+    const candles = this.db.candles(row.symbol, row.timeframe, from - (FEATURE_WARMUP_BARS + 50) * interval, to + (rules.capBars + windowBars + 1) * interval);
+    const btc = new Map(this.db.candles(BTC_SYMBOL, row.timeframe, from - 30 * interval, to).map(c => [c.start, c.close]));
+    for (const seg of contiguousSegments(candles, interval)) {
+      const events = buildEvents(row.symbol, row.timeframe, seg, { marginPct: margin, periods: this.pair, btcCloseByStart: btc, windowBars, capBars: rules.capBars });
+      for (const e of events) {
+        if (e.candleStart < from || e.candleStart > to) continue;
+        const labels: StoredLabels | null = e.labels ? { ...e.labels, windowBars } : null;
+        this.db.insertEvent({ ...e, labels, id: eventId(e.symbol, e.timeframe, e.candleStart, e.direction), marginPct: margin, source: 'replay', hidden: false, choppy: isChoppy(e.features), status: labels ? 'done' : 'open' }, now);
+      }
+    }
+    row.replayTo = to + interval;
+    this.db.saveSeries(row, now);
+    return true;
+  }
+
+  /** Measures open runs that have finished, and scores their forecasts. Returns how many were finished. */
+  private labelPass(s: UserSettings, now: number, max: number): number {
+    let done = 0;
+    for (const e of this.db.openEvents(max)) {
+      const interval = TIMEFRAME_MS[e.timeframe];
+      const rules = FORECAST_RULES[e.timeframe];
+      const windowBars = windowBarsFor(s, e.timeframe);
+      const horizon = e.candleStart + (Math.max(rules.capBars, windowBars) + 1) * interval;
+      if (horizon > now) continue; // cannot be complete yet
+      const labels = this.measure(e, windowBars);
+      if (labels) {
+        this.db.setLabels(e.id, labels, 'done');
+        this.scoreIfForecast(e, labels, now);
+        done++;
+      } else if (horizon < now - 2 * DAY_MS) {
+        this.db.setLabels(e.id, null, 'stopped'); // the candles it needs never arrived (gap, or the coin left long ago)
+      }
+    }
+    return done;
+  }
+
+  private measure(e: StoredEvent, windowBars: number): StoredLabels | null {
+    const interval = TIMEFRAME_MS[e.timeframe];
+    const rules = FORECAST_RULES[e.timeframe];
+    const candles = this.db.candles(e.symbol, e.timeframe, e.candleStart - (this.pair.slow * 6 + 120) * interval, e.candleStart + (Math.max(rules.capBars, windowBars) + 1) * interval);
+    const seg = contiguousSegments(candles, interval).find(g => g.some(c => c.start === e.candleStart));
+    if (!seg) return null;
+    const crosses = replayCrosses(seg, this.pair, e.marginPct);
+    const index = seg.findIndex(c => c.start === e.candleStart);
+    const next = crosses.find(c => c.index > index && c.direction !== e.direction)?.index ?? null;
+    const labels = labelCross(seg, { index, direction: e.direction }, next, { windowBars, capBars: rules.capBars });
+    return labels ? { ...labels, windowBars } : null;
+  }
+
+  private scoreIfForecast(e: StoredEvent, labels: StoredLabels, now: number): void {
+    const f = this.db.forecastOf(e.id);
+    if (!f || f.scoredAt !== null || f.body === 'null') return;
+    const body = JSON.parse(f.body) as { forecast: Forecast; windowBars: number };
+    const fc = body.forecast;
+    this.db.score(
+      e.id,
+      {
+        maxRun: labels.mfePct,
+        windowMax: labels.windowMaxPct,
+        windowClose: labels.windowClosePct,
+        runBars: labels.runBars,
+        runCapped: labels.runCapped,
+        inside: labels.mfePct >= fc.maxRun.p25 && labels.mfePct <= fc.maxRun.p75,
+        loss: rangeLoss(labels.mfePct, fc.maxRun),
+        sameWindow: body.windowBars === labels.windowBars
+      },
+      now
+    );
+  }
+
+  /**
+   * After a fixed-window change, finished runs are measured again with the new window, a few per run. Returns true
+   * when it did work. The check runs once per window setting (and once after each restart).
+   */
+  private relabelChangedWindows(s: UserSettings): boolean {
+    const windows = JSON.stringify((Object.keys(FORECAST_RULES) as Timeframe[]).map(tf => windowBarsFor(s, tf)));
+    if (this.windowsChecked === windows) return false;
+    const known = new Set(this.db.allSeries().map(r => modelKey(r.symbol, r.timeframe)));
+    let worked = false;
+    for (const tf of Object.keys(FORECAST_RULES) as Timeframe[]) {
+      for (const e of this.db.staleWindowEvents(tf, windowBarsFor(s, tf), 5)) {
+        worked = true;
+        const labels = known.has(modelKey(e.symbol, e.timeframe)) ? this.measure(e, windowBarsFor(s, tf)) : null;
+        this.db.setLabels(e.id, labels, labels ? 'done' : 'open'); // not measurable now: the label pass retries, then stops it
+      }
+    }
+    if (!worked) this.windowsChecked = windows;
+    else this.cache.clear();
+    return worked;
+  }
+
+  /** Tests a few more events of one model (walk-forward); returns how many were tested. */
+  private evalSlice(row: SeriesRow, margin: number, now: number): number {
+    let ev = parseEval(row.evalJson);
+    if (ev && Math.abs(ev.margin - margin) > 1e-9) ev = null;
+    const finished = ev && ev.up?.result && ev.down?.result;
+    if (!ev || (finished && now - ev.startedAt >= EVAL_EVERY_MS)) {
+      ev = { startedAt: now, margin, up: null, down: null, last: ev?.last ?? { up: null, down: null } };
+    } else if (finished) {
+      return 0;
+    }
+    let tested = 0;
+    for (const d of ['up', 'down'] as const) {
+      const side = ev[d];
+      if (side?.result) continue;
+      // The lists are read once per test (kept for its duration), so each run only computes.
+      const key = `eval|${row.symbol}|${row.timeframe}|${d}|${margin}|${ev.startedAt}`;
+      const mine = this.cached(`${key}|own`, ev.startedAt, () => this.db.doneEvents(row.symbol, row.timeframe, d, margin, OWN_LIMIT));
+      const pool = this.cached(`${key}|pool`, ev.startedAt, () => this.db.pooledEvents(row.timeframe, d, margin, row.symbol, POOL_LIMIT));
+      const st: SideEval = side ?? { next: Math.max(testStart(mine.length), mine.length - EVAL_MAX_TESTS), total: mine.length, sums: emptySums(), result: null };
+      const to = Math.min(st.next + EVAL_SLICE, mine.length);
+      st.sums = evaluateSlice(mine, pool, st.next, to, st.sums, DEFAULT_MODEL);
+      tested += to - st.next;
+      st.next = to;
+      if (st.next >= mine.length) {
+        st.result = summarise(d, mine.length, st.sums);
+        ev.last[d] = st.result;
+        this.cache.delete(`${key}|own`);
+        this.cache.delete(`${key}|pool`);
+      }
+      ev[d] = st;
+      break; // one side per slice
+    }
+    row.evalJson = JSON.stringify(ev);
+    this.db.saveSeries(row, now);
+    return Math.max(tested, 1);
+  }
+
+  // ================================================================ control panel and the daily file
+
+  status(watched: ReadonlyMap<string, readonly Timeframe[]>, s: UserSettings, now: number): ModelStatus[] {
+    const counts = new Map<string, { up: number; down: number; open: number }>();
+    for (const c of this.db.eventCounts()) {
+      const k = `${c.symbol}|${c.timeframe}`;
+      const v = counts.get(k) ?? { up: 0, down: 0, open: 0 };
+      if (c.status === 'done' && c.direction === 'up') v.up += c.n;
+      else if (c.status === 'done') v.down += c.n;
+      else if (c.status === 'open') v.open += c.n;
+      counts.set(k, v);
+    }
+    const out: ModelStatus[] = [];
+    const seen = new Set<string>();
+    const add = (symbol: string, tf: Timeframe, row: SeriesRow | null): void => {
+      const k = modelKey(symbol, tf);
+      // BTC kept only for the market feature (not watched, never learned from) is not a model.
+      if (seen.has(k) || (symbol === BTC_SYMBOL && !(watched.get(BTC_SYMBOL)?.includes(tf) ?? false) && !counts.has(k))) return;
+      seen.add(k);
+      const interval = TIMEFRAME_MS[tf];
+      const depthFrom = row?.backfillFrom ?? now - FORECAST_RULES[tf].depthDays * DAY_MS;
+      const history = row?.backfillDone ? 1 : row?.firstStart != null ? Math.min(1, Math.max(0, (now - row.firstStart) / Math.max(1, now - depthFrom))) : 0;
+      const replay = row?.firstStart != null && row.lastStart != null && row.replayTo != null ? Math.min(1, Math.max(0, (row.replayTo - row.firstStart) / Math.max(interval, row.lastStart + interval - row.firstStart))) : 0;
+      const ev = parseEval(row?.evalJson ?? null);
+      const sideProgress = (x: SideEval | null): number => (x?.result ? 1 : x && x.total > 0 ? Math.max(0, (x.next - testStart(x.total)) / Math.max(1, x.total - testStart(x.total))) : 0);
+      const tested = ev ? (sideProgress(ev.up) + sideProgress(ev.down)) / 2 : 0;
+      const last = ev?.last ?? { up: null, down: null };
+      const results = [last.up, last.down].filter((r): r is WalkForwardResult => r !== null && r.tested > 0);
+      const avg = (pick: (r: WalkForwardResult) => number): number | null => {
+        const v = results.map(pick).filter(Number.isFinite);
+        return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
+      };
+      const on = !s.forecast.disabled.includes(k);
+      const isWatched = watched.get(symbol)?.includes(tf) ?? false;
+      const stage: ModelStatus['stage'] = !s.forecast.enabled || !on || !row ? 'waiting' : history < 1 ? 'loading history' : replay < 0.999 ? 'replaying' : last.up || last.down ? 'ready' : 'testing';
+      out.push({
+        symbol,
+        timeframe: tf,
+        watched: isWatched,
+        on,
+        history,
+        replay,
+        tested,
+        stage,
+        candles: row?.firstStart != null && row.lastStart != null ? Math.round((row.lastStart - row.firstStart) / interval) + 1 : 0,
+        events: counts.get(k) ?? { up: 0, down: 0, open: 0 },
+        confidence: { up: last.up ? confidenceOf(last.up) : null, down: last.down ? confidenceOf(last.down) : null },
+        coverage: avg(r => r.coverage),
+        improvement: avg(r => r.improvement),
+        recent: this.db.recentInside(symbol, tf, 20),
+        lastForecastAt: this.db.lastForecastAt(symbol, tf),
+        windowBars: windowBarsFor(s, tf)
+      });
+    };
+    const rows = new Map(this.db.allSeries().map(r => [modelKey(r.symbol, r.timeframe), r]));
+    for (const [symbol, tfs] of watched) for (const tf of tfs) add(symbol, tf, rows.get(modelKey(symbol, tf)) ?? null);
+    for (const r of rows.values()) add(r.symbol, r.timeframe, r);
+    return out.sort((a, b) => Number(b.watched) - Number(a.watched) || a.symbol.localeCompare(b.symbol) || TIMEFRAME_MS[a.timeframe] - TIMEFRAME_MS[b.timeframe]);
+  }
+
+  /** The forecasts scored in [from, to) as a CSV file, and the one-line summary for the daily report. */
+  dailyCsv(from: number, to: number, timeZone: string): { summary: string; csv: string; rows: number } {
+    const rows = this.db.scored(from, to);
+    const local = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    const when = (ms: number): string => local.format(ms).replace(',', '');
+    const lines = [
+      csvRow([
+        'alert_candle', 'symbol', 'timeframe', 'side', 'kind', 'confidence', 'choppy', 'alert_hidden', 'entry',
+        'forecast_max_run_low', 'forecast_max_run_likely', 'forecast_max_run_high', 'actual_max_run', 'inside_range',
+        'forecast_window_close', 'actual_window_close', 'window_bars', 'forecast_bars_likely', 'actual_bars', 'run_capped', 'scored_at'
+      ])
+    ];
+    let inside = 0;
+    for (const r of rows) {
+      const [symbol, tf, start, dir] = r.eventId.split('|');
+      const body = JSON.parse(r.body) as { entry: number; windowBars: number; forecast: Forecast } | null;
+      const sc = JSON.parse(r.score) as { maxRun: number; windowClose: number; runBars: number; runCapped: boolean; inside: boolean };
+      if (sc.inside) inside++;
+      lines.push(
+        csvRow([
+          when(Number(start)), symbol, tf, dir === 'up' ? 'bullish' : 'bearish', r.kind, r.confidence, r.choppy ? 'yes' : 'no', r.hidden ? 'yes' : 'no', body?.entry,
+          body?.forecast.maxRun.p25, body?.forecast.maxRun.p50, body?.forecast.maxRun.p75, sc.maxRun, sc.inside ? 'yes' : 'no',
+          body?.forecast.windowClose.p50, sc.windowClose, body?.windowBars, body?.forecast.runBars.p50, sc.runBars, sc.runCapped ? 'yes' : 'no', when(r.scoredAt)
+        ])
+      );
+    }
+    const summary = rows.length
+      ? `Forecasts: ${rows.length} checked since the last report · ${Math.round((100 * inside) / rows.length)}% landed inside the likely range (about 50% is honest)`
+      : 'Forecasts: none finished since the last report';
+    return { summary, csv: `${lines.join('\r\n')}\r\n`, rows: rows.length };
+  }
+}
