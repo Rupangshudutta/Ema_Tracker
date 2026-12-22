@@ -1,7 +1,7 @@
 # S8: retiring the old bot (done 2026-10-20)
 
 Approved and done on 2026-10-20. The last v1 state is the git tag `v1-final`; restore any file with
-`git checkout v1-final -- <path>`. `src/ml` and `TensorFlow.js` stay until the AI work is decided. After the removal
+`git checkout v1-final -- <path>`. `src/ml` and `TensorFlow.js` were removed on 2026-12-22 (issue #4); the forecast work starts fresh in `core/forecast`. After the removal
 `npm audit` reports 0 vulnerabilities (was 18) and the build installs only the three pinned development tools.
 
 ## Remove (old v1 bot, replaced by v2)

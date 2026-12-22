@@ -12,7 +12,8 @@
     "cf:deploy": "wrangler deploy",
     "fixtures:delta": "node scripts/record-delta-fixtures.ts",
     "top": "node scripts/top-lists.ts",
-    "crosses": "node scripts/recent-crosses.ts"
+    "crosses": "node scripts/recent-crosses.ts",
+    "forecast:measure": "node scripts/forecast-measure.ts"
   },
   "author": "Nana",
   "license": "ISC",

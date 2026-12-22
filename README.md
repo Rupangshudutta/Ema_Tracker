@@ -43,6 +43,7 @@ npm run check        # secret scan, type checks, all tests
 npm run cf:dev       # local Worker (reads .dev.vars; standby without secrets)
 npm run top          # top gainers, losers and volume from live Delta data
 npm run crosses -- --hours=8 --timeframes=15m   # confirmed crosses the bot would have sent
+npm run forecast:measure -- --timeframes=15m,1h  # forecast model test on Delta history (read-only)
 ```
 
 | Folder | What |
@@ -51,13 +52,22 @@ npm run crosses -- --hours=8 --timeframes=15m   # confirmed crosses the bot woul
 | `core/domain` | EMA, closed-candle guard, confirmed and realtime rules, alert IDs |
 | `core/exchange` | Delta India REST client and live-feed messages |
 | `core/store` | SQLite notebook: settings, watchlist, signal state, outbox, counters |
+| `core/forecast` | Forecast model (in development, not connected to alerts yet): indicators, history replay, labels, nearest-neighbour model, walk-forward test |
 | `core/app` | Engine, live feed, watchlist rules, outbox, messages, Telegram menus, mini app, HTTP routes |
 | `runtimes/cloudflare` | Worker and Tracker Durable Object |
 | `runtimes/docker` | Node host, Dockerfile, compose file |
 | `test` | Unit, golden (recorded Delta candles) and end-to-end tests against a simulated Delta and Telegram |
 | `docs` | Runbook, settings reference, system design, architecture review |
 
-The v1 bot (Bybit, `main.js`) is retired; its last state is the git tag `v1-final`.
+The v1 bot (Bybit, `main.js`) is retired. Its code is on the `Simple` and `Complex-binance` branches; the
+`v1-final` tag that older docs mention was never pushed to GitHub. The unused v1 ML code (`src/ml`, `TensorFlow.js`)
+was removed; v2's forecast work lives in `core/forecast`.
+
+## Forecast (in development)
+
+A per-coin forecast for CONFIRMED crosses is being built: how far the move runs before the opposite cross, how far it
+moves within a fixed window, and how long it lasts, learned from each coin's own past crosses on Delta. It is not
+connected to alerts yet and changes no alert. Requirements and phases: issue #4.
 
 ## Security
 
