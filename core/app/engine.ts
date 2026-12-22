@@ -112,10 +112,12 @@ const FORECAST_STEP_SLACK_MS = 25_000;
 /**
  * Cloudflare's free plan allows 100,000 rows written and 5 million rows read a day for the whole account (reset at
  * 00:00 UTC), and past either one storage calls can fail, alerts included. Forecast work therefore stops for the
- * rest of the UTC day once the day's total reaches these shares, leaving the rest for alerts.
+ * rest of the UTC day once the day's total reaches these marks (the owner's choice on 2026-12-22: as high as is
+ * safe). The 15,000 rows written left over cover a whole day of alerts and wake-ups for 16 coins on 15m and up,
+ * plus the meter's own gap after a restart (up to 5 minutes uncounted).
  */
-const FORECAST_MAX_ROWS_WRITTEN = 60_000;
-const FORECAST_MAX_ROWS_READ = 3_000_000;
+const FORECAST_MAX_ROWS_WRITTEN = 85_000;
+const FORECAST_MAX_ROWS_READ = 4_000_000;
 const USAGE_SAVE_EVERY_MS = 5 * MINUTE_MS;
 const STALE_RETRY_MS = 5_000;
 const STALE_MAX_RETRIES = 6;
@@ -1301,12 +1303,13 @@ export class Engine {
   forecastPanel(): { settings: UserSettings['forecast']; models: ModelStatus[]; now: number; usage: SqlUsage | null; paused: boolean; limits: { written: number; read: number } } {
     const s = this.store.settings();
     const now = this.now();
+    const paused = this.forecastPaused(now);
     return {
       settings: s.forecast,
-      models: this.forecast.status(this.watchedTimeframes(), s, now),
+      models: this.forecast.status(this.watchedTimeframes(), s, now, !paused),
       now,
       usage: this.store.sql.usage?.(now) ?? null,
-      paused: this.forecastPaused(now),
+      paused,
       limits: { written: FORECAST_MAX_ROWS_WRITTEN, read: FORECAST_MAX_ROWS_READ }
     };
   }

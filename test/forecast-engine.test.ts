@@ -145,14 +145,14 @@ describe('engine: forecast replies (owner-approved)', () => {
     assert.ok(deep > 0, 'history loads while there is room');
     assert.equal(engine.forecastPanel().paused, false);
 
-    meter.written = 60_000; // the day's total reaches the forecast's share
+    meter.written = 85_000; // the day's total reaches the forecast's share
     const at = deep;
     const alertsBefore = w.sent().filter(t => CONFIRMED.test(t)).length;
     await runUntil(w, engine, START + 3 * 60 * MIN);
     assert.equal(deep, at, 'no forecast downloads while paused');
     const panel = engine.forecastPanel();
     assert.equal(panel.paused, true);
-    assert.equal(panel.usage?.written, 60_000);
+    assert.equal(panel.usage?.written, 85_000);
     assert.ok(w.sent().filter(t => CONFIRMED.test(t)).length > alertsBefore, 'CONFIRMED alerts still go out');
     assert.equal(w.sent().filter(t => /📈 <b>Forecast<\/b>/.test(t)).length, 0, 'no forecast replies while paused');
     assert.equal(engine.store.recentLog(50).filter(l => l.kind === 'forecast_paused').length, 1, 'logged once for the day');

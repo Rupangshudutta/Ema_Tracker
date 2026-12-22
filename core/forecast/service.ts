@@ -757,10 +757,12 @@ export class ForecastService {
 
   // ================================================================ control panel and the daily file
 
-  status(watched: ReadonlyMap<string, readonly Timeframe[]>, s: UserSettings, now: number): ModelStatus[] {
+  status(watched: ReadonlyMap<string, readonly Timeframe[]>, s: UserSettings, now: number, recount = true): ModelStatus[] {
     const counts = new Map<string, { up: number; down: number; open: number }>();
-    // Counting every stored run reads every run (rows read count against the free plan), so the count is kept a while.
-    if (!this.eventCountsCache || now - this.eventCountsCache.at >= COUNTS_CACHE_MS || now < this.eventCountsCache.at) this.eventCountsCache = { at: now, rows: this.db.eventCounts() };
+    // Counting every stored run reads every run (rows read count against the free plan), so the count is kept a while,
+    // and while forecast work is paused for the day's limits it is not read again at all.
+    const stale = !this.eventCountsCache || now - this.eventCountsCache.at >= COUNTS_CACHE_MS || now < this.eventCountsCache.at;
+    if (!this.eventCountsCache || (stale && recount)) this.eventCountsCache = { at: now, rows: this.db.eventCounts() };
     for (const c of this.eventCountsCache.rows) {
       const k = `${c.symbol}|${c.timeframe}`;
       const v = counts.get(k) ?? { up: 0, down: 0, open: 0 };

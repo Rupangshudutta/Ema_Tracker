@@ -106,10 +106,10 @@ therefore loads over minutes to hours, and tests take longer; the panel shows ho
 **Daily limits**: Cloudflare's free plan allows 100,000 rows written and 5,000,000 rows read a day for the whole
 account (reset at 00:00 UTC, 05:30 IST); past either one storage calls can fail, alerts included. The Durable Object
 meters every statement (and each alarm) and forecast work pauses for the rest of the UTC day once the day's total
-reaches 60,000 rows written or 3,000,000 read, leaving the rest for alerts. The first replay of a year of crosses for
+reaches 85,000 rows written or 4,000,000 read, leaving the rest (a whole day of alerts for 16 coins on 15m and up) for alerts. The first replay of a year of crosses for
 many coins can take more than one day's share; it then carries on the next day. The panel shows today's counts. The
 panel itself reads little: run counts are refreshed every 10 minutes, the list every minute and a model's detail every
-two minutes, only while it is open.
+two minutes, only while it is open; while forecast work is paused the run counts are not read again.
 
 Code in `core/forecast`; requirements in issue #4; every setting in [docs/SETTINGS_REFERENCE.md](docs/SETTINGS_REFERENCE.md).
 
