@@ -120,7 +120,11 @@ describe('forecast job', () => {
     assert.match(notes[0]!.html, /Confidence/);
     assert.equal(service.makeForecasts(s, closeAt).length, 0, 'one forecast per cross');
 
-    // Later the run finishes: it is measured and the forecast scored; the daily file lists it.
+    // Later the run finishes: it is measured and the forecast scored; the daily file lists it. Runs of a long
+    // timeframe that are not finished yet do not hold it up.
+    for (let k = 0; k < 10; k++) {
+      db.insertEvent({ ...db.doneEvents('SYNUSD', '15m', 'up', 0.05)[k]!, id: `LONG|4h|${k}|up`, symbol: 'LONGUSD', timeframe: '4h', labels: null, marginPct: 0.05, source: 'live', hidden: false, choppy: false, status: 'open', readyAt: coin[4199]!.start + 30 * DAY }, end);
+    }
     const later = coin[4199]!.start + MIN15;
     db.putCandles('SYNUSD', '15m', coin.slice(c.index, 4200), later);
     await service.step(delta.client, watched, s, later, 0, 0);
@@ -171,6 +175,7 @@ describe('forecast job', () => {
     // Re-added much later: the next close arrives with only recent candles.
     const back = fakeDelta({ SYNUSD: coin.slice(0, 4000) });
     service.recordClose('SYNUSD', '15m', coin.slice(3850, 4000), [], 0.05, null, end);
+    service.makeForecasts(settings(), end); // the close is stored in the forecast's own run
     assert.equal(db.series('SYNUSD', '15m')!.backfillDone, false);
     for (let i = 0; i < 10; i++) await service.step(back.client, watched, settings(), end, 10, 1);
     const row = db.series('SYNUSD', '15m')!;
@@ -208,6 +213,8 @@ describe('choppy label and forecast text', () => {
     assert.equal(csvField('a,b'), '"a,b"');
     assert.equal(csvField('say "hi"'), '"say ""hi"""');
     assert.equal(csvField(Number.NaN), '');
+    assert.equal(csvField('=HYPERLINK("x")'), `"'=HYPERLINK(""x"")"`, 'a formula is never run by a spreadsheet');
+    assert.equal(csvField(-0.5), '-0.5', 'numbers stay numbers');
   });
 
   it('the daily report gets the forecast line only when there is one', () => {
@@ -266,6 +273,16 @@ describe('outbox replies', () => {
     assert.match(r.sent[0]!.html, /CONFIRMED/);
     assert.deepEqual(r.sent[1], { html: 'forecast', replyTo: 500 });
     assert.equal(store.messageRef('note:forecast:a2')?.status, 'suppressed');
+  });
+
+  it('drops a reply whose message was never queued', async () => {
+    const store = new Store(openSqlite(':memory:'));
+    store.migrate();
+    const r = new Recorder();
+    put(store, 'note:forecast:gone', { type: 'note', html: 'forecast', replyTo: 'gone' });
+    await run(store, r);
+    assert.equal(r.sent.length, 0);
+    assert.equal(store.messageRef('note:forecast:gone')?.status, 'suppressed');
   });
 
   it('sends the daily file as a document replying to the report', async () => {

@@ -62,7 +62,7 @@ const MIGRATIONS: readonly Migration[] = [
     // Per coin and timeframe: what is stored, backfill and replay progress, the walk-forward test result.
     `CREATE TABLE IF NOT EXISTS fc_series (
        symbol TEXT NOT NULL, timeframe TEXT NOT NULL, first_start INTEGER, last_start INTEGER,
-       backfill_from INTEGER, backfill_done INTEGER NOT NULL DEFAULT 0, replay_to INTEGER, replay_margin REAL,
+       backfill_from INTEGER, backfill_done INTEGER NOT NULL DEFAULT 0, replay_to INTEGER, replay_margin REAL, replay_window INTEGER,
        eval TEXT, last_watched INTEGER NOT NULL, updated_at INTEGER NOT NULL,
        PRIMARY KEY (symbol, timeframe))`,
     // One row per confirmed cross (replayed or live): features at the cross and, once complete, its labels.
@@ -70,10 +70,12 @@ const MIGRATIONS: readonly Migration[] = [
        id TEXT PRIMARY KEY, symbol TEXT NOT NULL, timeframe TEXT NOT NULL, direction TEXT NOT NULL CHECK (direction IN ('up', 'down')),
        candle_start INTEGER NOT NULL, entry REAL NOT NULL, margin_pct REAL NOT NULL, source TEXT NOT NULL,
        hidden INTEGER NOT NULL DEFAULT 0, choppy INTEGER NOT NULL DEFAULT 0, features TEXT NOT NULL, labels TEXT,
-       status TEXT NOT NULL CHECK (status IN ('open', 'done', 'stopped')), created_at INTEGER NOT NULL)`,
-    'CREATE INDEX IF NOT EXISTS fc_event_series ON fc_event (symbol, timeframe, direction, candle_start)',
+       status TEXT NOT NULL CHECK (status IN ('open', 'done', 'stopped')), created_at INTEGER NOT NULL,
+       ready_at INTEGER NOT NULL DEFAULT 0)`,
+    'CREATE INDEX IF NOT EXISTS fc_event_series ON fc_event (symbol, timeframe, direction, status, candle_start)',
     'CREATE INDEX IF NOT EXISTS fc_event_pool ON fc_event (timeframe, direction, status, candle_start)',
-    "CREATE INDEX IF NOT EXISTS fc_event_open ON fc_event (status) WHERE status = 'open'",
+    // Open runs by the time they can first be measured, so short timeframes are never stuck behind long ones.
+    "CREATE INDEX IF NOT EXISTS fc_event_open ON fc_event (ready_at, symbol, timeframe) WHERE status = 'open'",
     "CREATE INDEX IF NOT EXISTS fc_event_live ON fc_event (created_at) WHERE source = 'live'",
     // Each forecast exactly as made (never changed) and, later, what actually happened.
     `CREATE TABLE IF NOT EXISTS fc_forecast (

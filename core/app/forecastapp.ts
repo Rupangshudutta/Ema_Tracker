@@ -73,7 +73,7 @@ export const FORECAST_APP_HTML = `<!doctype html>
   <div id="settings"></div>
   <h2>Fixed window</h2>
   <div class="card">
-    <div class="hint">How many candles after a confirmed cross the "next … " part of the forecast looks at. Changing it measures past runs again in the background.</div>
+    <div class="hint">How many candles after a confirmed cross the "next … " part of the forecast looks at. Changing it replays the history with the new window in the background.</div>
     <div id="windows" class="windows"></div>
     <button id="saveWindows" class="save" type="button">Save windows</button>
   </div>

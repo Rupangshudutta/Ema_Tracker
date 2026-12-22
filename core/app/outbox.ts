@@ -196,11 +196,12 @@ export async function deliver(o: DeliverOptions): Promise<DeliveryReport> {
           store.retryLater([n.row.id], now + REPLY_WAIT_MS, 'waiting for the message it replies to');
           continue;
         }
-        if (target && target.status !== 'sent' && target.status !== 'missed') {
-          store.markOutbox([n.row.id], 'suppressed', now, null, `the message it replies to was ${target.status}`);
+        if (!target || (target.status !== 'sent' && target.status !== 'missed')) {
+          // A reply makes no sense on its own: dropped when the message it answers was never sent.
+          store.markOutbox([n.row.id], 'suppressed', now, null, `the message it replies to was ${target ? target.status : 'never queued'}`);
           continue;
         }
-        replyTo = target?.messageId ?? undefined;
+        replyTo = target.messageId ?? undefined;
       }
       const doc = n.payload.document;
       let r: Awaited<ReturnType<typeof sendText>>;

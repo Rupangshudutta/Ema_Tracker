@@ -332,6 +332,30 @@ export class Engine {
     if (this.deliverAt !== null && this.now() >= this.deliverAt) await this.deliverNow(budget);
   }
 
+  /** The choppy reading of a series, kept across restarts (in meta) so realtime alerts have it before the next close. */
+  private rememberChop(key: string, chop: ChopInfo | null): void {
+    const before = this.chop.get(key);
+    this.chop.set(key, chop);
+    if (before === undefined || (before?.choppy ?? false) !== (chop?.choppy ?? false)) {
+      if (chop?.choppy) this.store.setMeta(`chop:${key}`, JSON.stringify(chop));
+      else this.store.deleteMeta(`chop:${key}`);
+    }
+  }
+
+  private chopOf(key: string): ChopInfo | null {
+    if (!this.chop.has(key)) {
+      const raw = this.store.getMeta(`chop:${key}`);
+      let v: ChopInfo | null = null;
+      try {
+        v = raw ? (JSON.parse(raw) as ChopInfo) : null;
+      } catch {
+        v = null;
+      }
+      this.chop.set(key, v);
+    }
+    return this.chop.get(key) ?? null;
+  }
+
   private scheduleForecast(at: number): void {
     if (this.forecastAt === null || at < this.forecastAt) this.forecastAt = at;
     this.requestWake(at);
@@ -1018,19 +1042,26 @@ export class Engine {
     // Choppy market (owner-approved change, 2026-12-22): the alert gets a label line, and with Hide choppy alerts on it
     // is not sent at all. Hidden crosses are still recorded for the forecast.
     const chop = safeChop(check.candles, margin);
-    const hide = s.forecast.hideChoppy && chop?.choppy === true;
     const closeCrosses: { candleStart: number; direction: 'up' | 'down'; close: number; hidden: boolean }[] = [];
     for (const c of res.crosses) {
+      const outcome = closeOutcome(c.candleStart, rt, c);
+      let earlier = rt !== null && rt.candleStart === c.candleStart && rt.alerted === c.direction;
+      let realtimeShown = false;
+      if (s.forecast.hideChoppy && rt !== null && rt.candleStart === c.candleStart) {
+        // Only with Hide choppy on: was this candle's realtime alert actually sent? Its result must then follow it,
+        // and a hidden one is never mentioned.
+        realtimeShown = this.store.hasMessage(await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: c.candleStart, direction: c.direction }));
+        earlier = earlier && realtimeShown;
+      }
+      const hide = s.forecast.hideChoppy && chop?.choppy === true && !realtimeShown;
       closeCrosses.push({ candleStart: c.candleStart, direction: c.direction, close: c.close, hidden: hide });
       if (hide) {
         this.count('alerts_hidden_choppy');
         continue;
       }
-      const outcome = closeOutcome(c.candleStart, rt, c);
-      const earlier = rt !== null && rt.candleStart === c.candleStart && rt.alerted === c.direction;
       messages.push({
         id: await alertId({ kind: 'confirmed', symbol, timeframe: tf, candleStart: c.candleStart, direction: c.direction }),
-        payload: { type: 'confirmed', symbol, timeframe: tf, direction: c.direction, candleStart: c.candleStart, close: c.close, spreadPct: c.spreadPct, marginPct: margin, realtimeAt: earlier ? (latest?.rtAlertedAt ?? null) : null, realtimeCancelled: outcome === 'confirmed-after-cancel', ctx, ...(chop?.choppy ? { chop } : {}) },
+        payload: { type: 'confirmed', symbol, timeframe: tf, direction: c.direction, candleStart: c.candleStart, close: c.close, spreadPct: c.spreadPct, marginPct: margin, realtimeAt: earlier ? (latest?.rtAlertedAt ?? null) : null, realtimeCancelled: outcome === 'confirmed-after-cancel' && (!s.forecast.hideChoppy || realtimeShown), ctx, ...(chop?.choppy ? { chop } : {}) },
         eventAt: c.candleStart + interval
       });
     }
@@ -1056,7 +1087,7 @@ export class Engine {
       for (const m of messages) this.enqueueAlert(m.id, m.payload, m.eventAt, now);
     });
     this.series.set(key, next);
-    this.chop.set(key, chop);
+    this.rememberChop(key, chop);
     if (!prior) this.print(`${symbol} ${tf}: baseline ${res.state.side ?? 'no side yet'} from ${check.candles.length} candles`);
     // Forecast bookkeeping runs after the alerts are safely stored, in its own transaction: it can never hold them up.
     if (s.forecast.enabled && this.role === 'active') {
@@ -1123,7 +1154,7 @@ export class Engine {
       const now = this.now();
       let message: { id: string; payload: AlertPayload } | null = null;
       // Choppy label and Hide choppy alerts (owner-approved, 2026-12-22), from the last close's reading.
-      const chop = this.chop.get(key) ?? null;
+      const chop = this.chopOf(key);
       const hide = s.forecast.hideChoppy && chop?.choppy === true;
       if (action.kind === 'alert' && hide) {
         this.count('alerts_hidden_choppy');
@@ -1132,10 +1163,6 @@ export class Engine {
           id: await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: candle.candleStart, direction: action.direction }),
           payload: { type: 'realtime', symbol, timeframe: tf, direction: action.direction, candleStart: candle.candleStart, price, spreadPct: action.spreadPct, marginPct: margin, ctx: this.tickerContext(symbol), ...(chop?.choppy ? { chop } : {}) }
         };
-        if (s.forecast.enabled && s.forecast.realtime && this.role === 'active') {
-          this.realtimeForecastJobs.push({ alertId: message.id, symbol, tf, direction: action.direction, price });
-          this.scheduleForecast(now + 1500);
-        }
       } else if (s.realtime.cancelNotes && (!s.forecast.hideChoppy || this.store.hasMessage(await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: candle.candleStart, direction: action.direction })))) {
         message = {
           id: await alertId({ kind: 'realtime-cancel', symbol, timeframe: tf, candleStart: candle.candleStart, direction: action.direction }),
@@ -1149,6 +1176,11 @@ export class Engine {
         if (message) this.enqueueAlert(message.id, message.payload, now, now);
       });
       this.series.set(key, next);
+      // Realtime forecast (off by default): only for an alert that is now really in the outbox.
+      if (message?.payload.type === 'realtime' && s.forecast.enabled && s.forecast.realtime && this.role === 'active' && this.store.hasMessage(message.id)) {
+        this.realtimeForecastJobs.push({ alertId: message.id, symbol, tf, direction: message.payload.direction, price });
+        this.scheduleForecast(now + 1500);
+      }
     }
   }
 
@@ -1214,7 +1246,7 @@ export class Engine {
         });
       }
       for (const j of jobs) {
-        const html = this.forecast.realtimeForecast(j.symbol, j.tf, j.direction, j.price, s, this.chop.get(seriesKey(j.symbol, j.tf)) ?? null, now);
+        const html = this.forecast.realtimeForecast(j.symbol, j.tf, j.direction, j.price, s, this.chopOf(seriesKey(j.symbol, j.tf)), now);
         if (html && this.enqueueForecastNote(j.alertId, html, now)) queued = true;
       }
     } catch (err) {

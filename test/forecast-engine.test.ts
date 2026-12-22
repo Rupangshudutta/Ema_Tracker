@@ -45,6 +45,34 @@ describe('engine: choppy market (owner-approved)', () => {
   });
 });
 
+describe('engine: Hide choppy keeps each alert story whole', () => {
+  it('a REALTIME alert that was sent always gets its result, even when the close reads choppy', async () => {
+    const w = world();
+    const engine = makeEngine(w);
+    assert.ok(engine.updateSettings('test', 'test', s => ({ ...s, forecast: { ...s.forecast, hideChoppy: true } })).ok);
+    await runUntil(w, engine, START + 2 * 60 * MIN);
+    // Each last close reads "not choppy" for the realtime decision, while every close itself is choppy.
+    const chop = (engine as unknown as { chop: Map<string, unknown> }).chop;
+    for (let m = 0; m < 6 * 60; m++) {
+      chop.set('ZIGUSD|15m', null);
+      w.now += MIN;
+      w.heartbeat();
+      w.tick('ZIGUSD');
+      await engine.wake();
+      w.now += 4000;
+      await engine.wake();
+    }
+    const texts = w.sent();
+    const realtime = texts.filter(t => REALTIME.test(t));
+    assert.ok(realtime.length > 0, 'realtime alerts were sent');
+    for (const r of realtime) {
+      const close = /closes (\d\d:\d\d)/.exec(r)![1]!;
+      const followed = texts.slice(texts.indexOf(r) + 1).some(t => (CONFIRMED.test(t) && t.includes(`–${close}`)) || t.includes(`at the ${close}`) || (/REALTIME CANCELLED/.test(t) && t.includes(close)));
+      assert.ok(followed, `the ${close} realtime alert got its result`);
+    }
+  });
+});
+
 describe('engine: forecast replies (owner-approved)', () => {
   it('loads history in the background and replies to each CONFIRMED alert with its forecast', async () => {
     const w = world();

@@ -23,6 +23,8 @@ export interface SeriesRow {
   /** Crosses are replayed into events up to (not including) this candle start, at replayMargin. */
   replayTo: number | null;
   replayMargin: number | null;
+  /** Fixed window the replayed labels were measured with (a change replays the history again). */
+  replayWindow: number | null;
   /** Walk-forward test state and results (JSON, see service.ts). */
   evalJson: string | null;
   lastWatched: number;
@@ -37,6 +39,8 @@ export interface StoredEvent extends ForecastEvent {
   hidden: boolean;
   choppy: boolean;
   status: EventStatus;
+  /** When an open run can first be measured (its cap and window have passed). */
+  readyAt?: number;
 }
 
 /** Labels as stored: the window they were measured with travels with them. */
@@ -93,6 +97,8 @@ function toEvent(r: EventDbRow): StoredEvent {
 }
 
 const EVENT_COLUMNS = 'id, symbol, timeframe, direction, candle_start, entry, margin_pct, source, hidden, choppy, features, labels, status';
+/** Bars after a cross until its run and window are both complete. */
+export const readyAfterBars = (capBars: number, windowBars: number): number => Math.max(capBars, windowBars) + 1;
 const sameMargin = 'ABS(margin_pct - ?) < 0.000001';
 
 export class ForecastDb {
@@ -188,8 +194,8 @@ export class ForecastDb {
 
   allSeries(): SeriesRow[] {
     return this.sql
-      .all<{ symbol: string; timeframe: string; first_start: number | null; last_start: number | null; backfill_from: number | null; backfill_done: number; replay_to: number | null; replay_margin: number | null; eval: string | null; last_watched: number }>(
-        'SELECT symbol, timeframe, first_start, last_start, backfill_from, backfill_done, replay_to, replay_margin, eval, last_watched FROM fc_series ORDER BY symbol, timeframe'
+      .all<{ symbol: string; timeframe: string; first_start: number | null; last_start: number | null; backfill_from: number | null; backfill_done: number; replay_to: number | null; replay_margin: number | null; replay_window: number | null; eval: string | null; last_watched: number }>(
+        'SELECT symbol, timeframe, first_start, last_start, backfill_from, backfill_done, replay_to, replay_margin, replay_window, eval, last_watched FROM fc_series ORDER BY symbol, timeframe'
       )
       .filter(r => isTimeframe(r.timeframe))
       .map(r => ({
@@ -201,6 +207,7 @@ export class ForecastDb {
         backfillDone: r.backfill_done === 1,
         replayTo: r.replay_to,
         replayMargin: r.replay_margin,
+        replayWindow: r.replay_window,
         evalJson: r.eval,
         lastWatched: r.last_watched
       }));
@@ -208,12 +215,12 @@ export class ForecastDb {
 
   saveSeries(r: SeriesRow, now: number): void {
     this.sql.run(
-      `INSERT INTO fc_series (symbol, timeframe, first_start, last_start, backfill_from, backfill_done, replay_to, replay_margin, eval, last_watched, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO fc_series (symbol, timeframe, first_start, last_start, backfill_from, backfill_done, replay_to, replay_margin, replay_window, eval, last_watched, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(symbol, timeframe) DO UPDATE SET first_start = excluded.first_start, last_start = excluded.last_start,
          backfill_from = excluded.backfill_from, backfill_done = excluded.backfill_done, replay_to = excluded.replay_to,
-         replay_margin = excluded.replay_margin, eval = excluded.eval, last_watched = excluded.last_watched, updated_at = excluded.updated_at`,
-      r.symbol, r.timeframe, r.firstStart, r.lastStart, r.backfillFrom, r.backfillDone ? 1 : 0, r.replayTo, r.replayMargin, r.evalJson, r.lastWatched, now
+         replay_margin = excluded.replay_margin, replay_window = excluded.replay_window, eval = excluded.eval, last_watched = excluded.last_watched, updated_at = excluded.updated_at`,
+      r.symbol, r.timeframe, r.firstStart, r.lastStart, r.backfillFrom, r.backfillDone ? 1 : 0, r.replayTo, r.replayMargin, r.replayWindow, r.evalJson, r.lastWatched, now
     );
   }
 
@@ -222,13 +229,18 @@ export class ForecastDb {
   /** Records a cross; false when it is already there (a live cross that the replay also finds, or the reverse). */
   insertEvent(e: StoredEvent, now: number): boolean {
     const added = this.sql.run(
-      `INSERT OR IGNORE INTO fc_event (id, symbol, timeframe, direction, candle_start, entry, margin_pct, source, hidden, choppy, features, labels, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT OR IGNORE INTO fc_event (id, symbol, timeframe, direction, candle_start, entry, margin_pct, source, hidden, choppy, features, labels, status, created_at, ready_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       e.id, e.symbol, e.timeframe, e.direction, e.candleStart, e.entry, e.marginPct, e.source, e.hidden ? 1 : 0, e.choppy ? 1 : 0,
-      fromFeatures(e.features), e.labels ? JSON.stringify(e.labels) : null, e.status, now
+      fromFeatures(e.features), e.labels ? JSON.stringify(e.labels) : null, e.status, now, e.readyAt ?? e.candleStart
     );
     if (added) this.version++;
     return added;
+  }
+
+  /** A replay found new labels for a finished run that was measured with another fixed window: they replace the old ones. */
+  updateWindowLabels(id: string, labels: StoredLabels): void {
+    if (this.sql.run("UPDATE fc_event SET labels = ? WHERE id = ? AND status = 'done' AND json_extract(labels, '$.windowBars') <> ?", JSON.stringify(labels), id, labels.windowBars)) this.version++;
   }
 
   setLabels(id: string, labels: StoredLabels | null, status: EventStatus): void {
@@ -258,7 +270,7 @@ export class ForecastDb {
 
   /** Forecast switched on again: runs stopped while it was off are measured again (if their candles are there). */
   reviveStopped(): void {
-    if (this.sql.run("UPDATE fc_event SET status = 'open' WHERE status = 'stopped'")) this.version++;
+    if (this.sql.run("UPDATE fc_event SET status = 'open', ready_at = 0 WHERE status = 'stopped'")) this.version++;
   }
 
   /** The newest completed events of other coins on this timeframe and side (the pooled model), newest first. */
@@ -274,15 +286,19 @@ export class ForecastDb {
     return r ? toEvent(r) : null;
   }
 
-  openEvents(limit: number): StoredEvent[] {
-    return this.sql.all<EventDbRow>(`SELECT ${EVENT_COLUMNS} FROM fc_event WHERE status = 'open' ORDER BY candle_start LIMIT ?`, limit).map(toEvent);
+  /** Open runs that can be measured by now, the longest waiting first. */
+  readyEvents(now: number, limit: number): StoredEvent[] {
+    return this.sql.all<EventDbRow>(`SELECT ${EVENT_COLUMNS} FROM fc_event WHERE status = 'open' AND ready_at <= ? ORDER BY ready_at LIMIT ?`, now, limit).map(toEvent);
   }
 
-  /** Done events whose fixed window differs from today's setting (they are measured again). */
-  staleWindowEvents(tf: Timeframe, windowBars: number, limit: number): StoredEvent[] {
-    return this.sql
-      .all<EventDbRow>(`SELECT ${EVENT_COLUMNS} FROM fc_event WHERE timeframe = ? AND status = 'done' AND json_extract(labels, '$.windowBars') <> ? LIMIT ?`, tf, windowBars, limit)
-      .map(toEvent);
+  /** Not measurable yet (candles missing): tried again later, so it does not hold up the others. */
+  retryLater(id: string, at: number): void {
+    this.sql.run('UPDATE fc_event SET ready_at = ? WHERE id = ?', at, id);
+  }
+
+  /** Coins and timeframes that still have runs being measured. */
+  openSeries(): { symbol: string; timeframe: string }[] {
+    return this.sql.all("SELECT DISTINCT symbol, timeframe FROM fc_event INDEXED BY fc_event_open WHERE status = 'open'");
   }
 
   eventCounts(): { symbol: string; timeframe: string; direction: string; status: string; n: number }[] {
