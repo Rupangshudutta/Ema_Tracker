@@ -73,6 +73,7 @@ Live alerts while a candle is still open. They run on every watchlist coin and t
 
 | Name | What it does | Default | Allowed values | Where it is set | Who changes it |
 | --- | --- | --- | --- | --- | --- |
+| `realtime.alerts` | Send REALTIME alerts to Telegram. Off: crosses are still tracked, but no REALTIME, REALTIME CANCELLED or NOT CONFIRMED message is sent; CONFIRMED alerts go out as usual | on | on, off | Telegram menu (Settings > Realtime alerts) | You |
 | `realtimeCancelNotes` | Send a short note when a realtime cross undoes itself before the close | on | on, off | Telegram menu | You |
 | `feedStaleSeconds` | Silence on the live feed before the bot reconnects (Delta heartbeat is every 30 s) | 35 | Fixed | Config file in git | Nobody |
 | `reconnectDelaysSeconds` | Wait before reconnecting after 0, 1, 2... quick drops in a row (Delta allows 150 connections per IP per 5 min) | 2, 5, 15, 60, 300, 600 | Fixed | Config file in git | Nobody |

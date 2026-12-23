@@ -1067,6 +1067,8 @@ export class Engine {
     const messages: { id: string; payload: AlertPayload; eventAt: number }[] = [];
     const ctx = this.tickerContext(symbol);
     const rt = prior ? (latest?.rt ?? null) : null;
+    // A realtime alert may not have been sent (Hide choppy on, or Realtime alerts off): its follow-ups then check the outbox.
+    const checkShown = s.forecast.hideChoppy || !s.realtime.alerts;
     // Choppy market (owner-approved change, 2026-12-22): the alert gets a label line, and with Hide choppy alerts on it
     // is not sent at all. Hidden crosses are still recorded for the forecast.
     const chop = safeChop(check.candles, tf, margin);
@@ -1078,9 +1080,9 @@ export class Engine {
       const outcome = closeOutcome(c.candleStart, rt, c);
       let earlier = rt !== null && rt.candleStart === c.candleStart && rt.alerted === c.direction;
       let realtimeShown = false;
-      if (s.forecast.hideChoppy && rt !== null && rt.candleStart === c.candleStart) {
-        // Only with Hide choppy on: was this candle's realtime alert actually sent? Its result must then follow it,
-        // and a hidden one is never mentioned.
+      if (checkShown && rt !== null && rt.candleStart === c.candleStart) {
+        // Only with Hide choppy on or Realtime alerts off: was this candle's realtime alert actually sent? Its result
+        // must then follow it, and one that was not sent is never mentioned.
         realtimeShown = this.store.hasMessage(await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: c.candleStart, direction: c.direction }));
         earlier = earlier && realtimeShown;
       }
@@ -1092,14 +1094,14 @@ export class Engine {
       }
       messages.push({
         id: await alertId({ kind: 'confirmed', symbol, timeframe: tf, candleStart: c.candleStart, direction: c.direction }),
-        payload: { type: 'confirmed', symbol, timeframe: tf, direction: c.direction, candleStart: c.candleStart, close: c.close, spreadPct: c.spreadPct, marginPct: margin, realtimeAt: earlier ? (latest?.rtAlertedAt ?? null) : null, realtimeCancelled: outcome === 'confirmed-after-cancel' && (!s.forecast.hideChoppy || realtimeShown), ctx, ...(cChop?.choppy ? { chop: cChop } : {}) },
+        payload: { type: 'confirmed', symbol, timeframe: tf, direction: c.direction, candleStart: c.candleStart, close: c.close, spreadPct: c.spreadPct, marginPct: margin, realtimeAt: earlier ? (latest?.rtAlertedAt ?? null) : null, realtimeCancelled: outcome === 'confirmed-after-cancel' && (!checkShown || realtimeShown), ctx, ...(cChop?.choppy ? { chop: cChop } : {}) },
         eventAt: c.candleStart + interval
       });
     }
     if (rt?.alerted && rt.candleStart <= res.state.lastCloseStart && !res.crosses.some(c => c.candleStart === rt.candleStart)) {
       const outcome = closeOutcome(rt.candleStart, rt, null);
-      // A realtime alert hidden as choppy gets no NOT CONFIRMED follow-up either.
-      const shown = !s.forecast.hideChoppy || this.store.hasMessage(await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: rt.candleStart, direction: rt.alerted }));
+      // A realtime alert hidden as choppy, or not sent because Realtime alerts is off, gets no NOT CONFIRMED follow-up.
+      const shown = !checkShown || this.store.hasMessage(await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: rt.candleStart, direction: rt.alerted }));
       if (shown && (outcome === 'realtime-not-confirmed' || (outcome === 'realtime-cancelled' && !s.realtime.cancelNotes))) {
         messages.push({
           id: await alertId({ kind: 'not-confirmed', symbol, timeframe: tf, candleStart: rt.candleStart, direction: rt.alerted }),
@@ -1187,14 +1189,18 @@ export class Engine {
       // Choppy label and Hide choppy alerts (owner-approved, 2026-12-22), from the last close's reading.
       const chop = this.chopOf(key);
       const hide = s.forecast.hideChoppy && chop?.choppy === true;
+      // Realtime alerts off (owner's switch, 2026-12-23): the cross is still tracked, only the Telegram message is skipped.
+      const checkShown = s.forecast.hideChoppy || !s.realtime.alerts;
       if (action.kind === 'alert' && hide) {
         this.count('alerts_hidden_choppy');
+      } else if (action.kind === 'alert' && !s.realtime.alerts) {
+        // Not sent. Its cancel note and NOT CONFIRMED follow-up are skipped too, because they check the outbox.
       } else if (action.kind === 'alert') {
         message = {
           id: await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: candle.candleStart, direction: action.direction }),
           payload: { type: 'realtime', symbol, timeframe: tf, direction: action.direction, candleStart: candle.candleStart, price, spreadPct: action.spreadPct, marginPct: margin, ctx: this.tickerContext(symbol), ...(chop?.choppy ? { chop } : {}) }
         };
-      } else if (s.realtime.cancelNotes && (!s.forecast.hideChoppy || this.store.hasMessage(await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: candle.candleStart, direction: action.direction })))) {
+      } else if (s.realtime.cancelNotes && (!checkShown || this.store.hasMessage(await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: candle.candleStart, direction: action.direction })))) {
         message = {
           id: await alertId({ kind: 'realtime-cancel', symbol, timeframe: tf, candleStart: candle.candleStart, direction: action.direction }),
           payload: { type: 'realtime-cancel', symbol, timeframe: tf, direction: action.direction, candleStart: candle.candleStart, price, spreadPct: action.spreadPct }

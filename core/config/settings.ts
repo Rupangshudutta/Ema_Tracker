@@ -117,6 +117,12 @@ export interface UserSettings {
     marginPct: number;
   };
   realtime: {
+    /**
+     * Send REALTIME alerts to Telegram (owner's switch, 2026-12-23). Off: realtime crosses are still worked out (so
+     * confirmed alerts and the forecast are unaffected), but no REALTIME alert, REALTIME CANCELLED note or NOT CONFIRMED
+     * follow-up is sent.
+     */
+    alerts: boolean;
     /** Send a note when a realtime cross undoes itself before the candle closes. */
     cancelNotes: boolean;
   };
@@ -160,7 +166,7 @@ export const DEFAULT_FORECAST_SETTINGS: ForecastSettings = { enabled: false, hid
 export const DEFAULT_USER_SETTINGS: UserSettings = {
   coins: { volumeThresholdUsd: 10e6, defaultTimeframes: ['15m'], removal: 'manual', autoAdd: true },
   signal: { marginPct: 0.05 },
-  realtime: { cancelNotes: true },
+  realtime: { alerts: true, cancelNotes: true },
   delivery: { pausedUntil: null },
   monitoring: { dailyReportTime: '09:00', timeZone: 'Asia/Kolkata' },
   forecast: DEFAULT_FORECAST_SETTINGS
@@ -179,7 +185,10 @@ export function storedSettings(s: UserSettings): Record<string, unknown> {
   const coins: Partial<UserSettings['coins']> = { ...s.coins };
   if (s.coins.removal === 'manual') delete coins.removal;
   if (s.coins.autoAdd) delete coins.autoAdd;
-  const out: Record<string, unknown> = { ...s, coins };
+  // realtime.alerts (2026-12-23) likewise: left out while it is on.
+  const realtime: Partial<UserSettings['realtime']> = { ...s.realtime };
+  if (s.realtime.alerts) delete realtime.alerts;
+  const out: Record<string, unknown> = { ...s, coins, realtime };
   // forecast.neural (2026-12-23) likewise: left out while it is off.
   const forecast: Partial<ForecastSettings> = { ...s.forecast };
   if (!s.forecast.neural) delete forecast.neural;
@@ -217,7 +226,7 @@ export function validateUserSettings(input: unknown): ValidationResult<UserSetti
   const known: Record<keyof UserSettings, readonly string[]> = {
     coins: ['volumeThresholdUsd', 'defaultTimeframes', 'removal', 'autoAdd'],
     signal: ['marginPct'],
-    realtime: ['cancelNotes'],
+    realtime: ['alerts', 'cancelNotes'],
     delivery: ['pausedUntil'],
     monitoring: ['dailyReportTime', 'timeZone'],
     forecast: ['enabled', 'hideChoppy', 'realtime', 'windowBars', 'disabled', 'neural']
@@ -258,6 +267,9 @@ export function validateUserSettings(input: unknown): ValidationResult<UserSetti
 
   const cancelNotes = realtime.cancelNotes ?? d.realtime.cancelNotes;
   if (typeof cancelNotes !== 'boolean') errors.push('realtime.cancelNotes must be true or false');
+
+  const realtimeAlerts = realtime.alerts ?? d.realtime.alerts;
+  if (typeof realtimeAlerts !== 'boolean') errors.push('realtime.alerts must be true or false');
 
   const pausedUntil = delivery.pausedUntil === undefined ? d.delivery.pausedUntil : delivery.pausedUntil;
   if (pausedUntil !== null && !(typeof pausedUntil === 'number' && Number.isInteger(pausedUntil) && pausedUntil > 0)) {
@@ -305,7 +317,7 @@ export function validateUserSettings(input: unknown): ValidationResult<UserSetti
     value: {
       coins: { volumeThresholdUsd: volume!, defaultTimeframes: [...(tfList as Timeframe[])].sort((a, b) => TIMEFRAME_MS[a] - TIMEFRAME_MS[b]), removal: removal as RemovalMode, autoAdd: autoAdd as boolean },
       signal: { marginPct: margin! },
-      realtime: { cancelNotes: cancelNotes as boolean },
+      realtime: { alerts: realtimeAlerts as boolean, cancelNotes: cancelNotes as boolean },
       delivery: { pausedUntil: pausedUntil as number | null },
       monitoring: { dailyReportTime: reportTime as string, timeZone: tz as string },
       forecast: { enabled, hideChoppy, realtime: realtimeForecast, windowBars, disabled: [...new Set(disabled as string[])].sort(), neural }

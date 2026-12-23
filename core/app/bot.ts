@@ -86,6 +86,7 @@ function settingsScreen(engine: Engine): Screen {
       `<b>Volume filter</b> ${fmtUsd(s.coins.volumeThresholdUsd)}: coins above this 24 h volume join the watchlist by themselves.`,
       `<b>Removal</b> ${REMOVAL_LABEL[s.coins.removal]}: ${removalRule(s)}.`,
       `<b>New coins start on</b> ${s.coins.defaultTimeframes.join(', ')}.`,
+      `<b>Realtime alerts</b> ${onOff(s.realtime.alerts)}: ${s.realtime.alerts ? '⚡ REALTIME alerts are sent while the candle is still open, then CONFIRMED at the close' : 'only CONFIRMED alerts are sent (no REALTIME, REALTIME CANCELLED or NOT CONFIRMED messages)'}.`,
       `<b>Cancel notes</b> ${s.realtime.cancelNotes ? 'on' : 'off'}: a short note when a realtime cross reverses before the close.`,
       `<b>Daily report</b> at ${s.monitoring.dailyReportTime} ${tzLabel(s.monitoring.timeZone)}.`,
       `<b>Auto add</b> ${onOff(s.coins.autoAdd)}: ${s.coins.autoAdd ? 'coins above the volume filter join the watchlist by themselves' : 'only coins you add join the watchlist'}.`,
@@ -96,7 +97,8 @@ function settingsScreen(engine: Engine): Screen {
       inline_keyboard: [
         [button(`Margin ${s.signal.marginPct.toFixed(2)}%`, 'nav:m'), button(`Volume ${fmtUsd(s.coins.volumeThresholdUsd)}`, 'nav:v')],
         [button(`New coins: ${s.coins.defaultTimeframes.join(', ')}`, 'nav:tf'), button(`Removal: ${REMOVAL_LABEL[s.coins.removal]}`, 'nav:rm')],
-        [button(`Auto add: ${onOff(s.coins.autoAdd)}`, 'aa'), button(`Cancel notes: ${s.realtime.cancelNotes ? 'on' : 'off'}`, 'cn')],
+        [button(`⚡ Realtime alerts: ${onOff(s.realtime.alerts)}`, 'ra'), button(`Cancel notes: ${s.realtime.cancelNotes ? 'on' : 'off'}`, 'cn')],
+        [button(`Auto add: ${onOff(s.coins.autoAdd)}`, 'aa')],
         [button(`🔮 Forecast: ${onOff(s.forecast.enabled)}`, 'fc'), button(`Hide choppy: ${onOff(s.forecast.hideChoppy)}`, 'hc')],
         ...(forecastApp ? [[{ text: '🔮 Forecast models', web_app: { url: forecastApp } }]] : []),
         [button(`Report ${s.monitoring.dailyReportTime}`, 'nav:rt')],
@@ -289,8 +291,13 @@ async function onCallback(engine: Engine, data: string, actor: string): Promise<
     }
     case 'cn': {
       const on = !engine.settings().realtime.cancelNotes;
-      const r = engine.updateSettings(`cancel notes ${on ? 'on' : 'off'}`, actor, s => ({ ...s, realtime: { cancelNotes: on } }));
+      const r = engine.updateSettings(`cancel notes ${on ? 'on' : 'off'}`, actor, s => ({ ...s, realtime: { ...s.realtime, cancelNotes: on } }));
       return r.ok ? { screen: settingsScreen(engine), toast: `Cancel notes ${on ? 'on' : 'off'}` } : failed(r.errors);
+    }
+    case 'ra': {
+      const on = !engine.settings().realtime.alerts;
+      const r = engine.updateSettings(`realtime alerts ${onOff(on)}`, actor, s => ({ ...s, realtime: { ...s.realtime, alerts: on } }));
+      return r.ok ? { screen: settingsScreen(engine), toast: on ? 'Realtime alerts on' : 'Realtime alerts off: only CONFIRMED alerts are sent' } : failed(r.errors);
     }
     case 'aa': {
       const on = !engine.settings().coins.autoAdd;
