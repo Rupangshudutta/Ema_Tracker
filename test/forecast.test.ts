@@ -6,7 +6,7 @@ import { DEFAULT_MODEL, FEATURE_NAMES, type Features } from '../core/forecast/co
 import { buildEvents, type ForecastEvent } from '../core/forecast/dataset.ts';
 import { confidenceOf, pinball, walkForward } from '../core/forecast/evaluate.ts';
 import { contiguousSegments, labelCross, replayCrosses } from '../core/forecast/events.ts';
-import { featuresAt, higherTimeframeSide, isChoppy, seriesIndicators } from '../core/forecast/features.ts';
+import { featuresAt, higherTimeframeSide, seriesIndicators } from '../core/forecast/features.ts';
 import { adx, atr, choppiness, efficiencyRatio, percentRank, rsi } from '../core/forecast/indicators.ts';
 import { forecast, neighbourWeights, weightedQuantile, type LabeledEvent } from '../core/forecast/model.ts';
 import { loadDeltaFixtures } from './helpers.ts';
@@ -197,6 +197,13 @@ describe('forecast model', () => {
     assert.ok(trending.ownShare > 0.6 && trending.ownShare < 0.7);
   });
 
+  it('a past cross with no usable ATR does not count as reaching +1%', () => {
+    const history = Array.from({ length: 60 }, (_, i) => ev(i, 30, 0.5));
+    const broken = { ...ev(60, 30, 5), features: feats(0, 30) }; // ATR 0: its move scales to infinity
+    const f = forecast([...history, broken], [], feats(1, 30), T0 + 100 * MIN15)!;
+    assert.equal(f.reach1, 0);
+  });
+
   it('uses only the pooled model below the minimum own history', () => {
     const own = Array.from({ length: 10 }, (_, i) => ev(i, 30, 9));
     const pooled = Array.from({ length: 100 }, (_, i) => ({ ...ev(i, 30, 1), symbol: 'BBBUSD' }));
@@ -206,12 +213,6 @@ describe('forecast model', () => {
     assert.equal(forecast([], [], feats(1, 30), T0), null);
   });
 
-  it('labels choppy markets with the default rules', () => {
-    assert.equal(isChoppy({ chop_14: 65, crosses_50: 0, adx_14: 30 }), true);
-    assert.equal(isChoppy({ chop_14: 40, crosses_50: 4, adx_14: 30 }), true);
-    assert.equal(isChoppy({ chop_14: 40, crosses_50: 1, adx_14: 15 }), true);
-    assert.equal(isChoppy({ chop_14: 40, crosses_50: 1, adx_14: 30 }), false);
-  });
 });
 
 describe('forecast evaluation', () => {

@@ -22,8 +22,12 @@ import { csvRow, renderForecast, type ChopInfo } from './render.ts';
 const DAY_MS = 86_400_000;
 /** Market-wide feature: BTC on the same timeframe. */
 export const BTC_SYMBOL = 'BTCUSD';
-/** Candles kept around a cross to compute its features (EMA 200 and the 100-bar ranks need ~250). */
-const FEATURE_CANDLES = 320;
+/**
+ * Candles read before a cross to compute its features, live and in replay alike. EMA 200 needs far more than its 200
+ * to forget its seed: with 320 (the old value) its side differed from a long history's on about 3% of crosses; with
+ * 900 the seed's weight is under 0.1% and live and replay agree (test/forecast-service.test.ts).
+ */
+const FEATURE_CANDLES = 900;
 const PAGE = 1998;
 /** Replay works through this many candles of history per slice. */
 const REPLAY_SLICE = 500;
@@ -253,6 +257,8 @@ export class ForecastService {
   /** Candle closes waiting to be stored, and crosses waiting for their features (one per run, after the alerts). */
   private closes: { symbol: string; tf: Timeframe; candles: Candle[]; crosses: readonly CloseCross[]; marginPct: number; chop: ChopInfo | null }[] = [];
   private pending: { symbol: string; tf: Timeframe; cross: CloseCross; marginPct: number; chop: ChopInfo | null }[] = [];
+  /** The alert's sideways reading (with its box) by event, until the forecast reply quotes it (memory only). */
+  private alertChop = new Map<string, ChopInfo>();
   /** Event lists for forecasts and tests, so each run reads the database little (free plan: 10 ms of CPU a run). */
   private cache = new Map<string, { at: number; events: LabeledEvent[] }>();
   /** Series with runs still being measured (read every 15 min: the query scans the open runs). */
@@ -310,9 +316,14 @@ export class ForecastService {
   private insertLiveEvent(symbol: string, tf: Timeframe, c: CloseCross, marginPct: number, chop: ChopInfo | null, now: number): void {
     const f = this.featuresAt(symbol, tf, c.candleStart, c.direction, marginPct);
     if (!f) return; // not enough history yet; the replay finds this cross later from stored candles
+    const id = eventId(symbol, tf, c.candleStart, c.direction);
+    if (chop) {
+      this.alertChop.set(id, chop);
+      if (this.alertChop.size > 200) this.alertChop.delete(this.alertChop.keys().next().value!);
+    }
     this.db.insertEvent(
       {
-        id: eventId(symbol, tf, c.candleStart, c.direction),
+        id,
         symbol,
         timeframe: tf,
         direction: c.direction,
@@ -414,7 +425,9 @@ export class ForecastService {
       return null;
     }
     this.db.insertForecast(e.id, 'confirmed', made.confidence, { entry: e.entry, windowBars: made.windowBars, forecast: made.forecast }, now);
-    const chop = { choppy: e.choppy, chop: e.features.chop_14, adx: e.features.adx_14, crosses50: e.features.crosses_50 };
+    // The alert's own reading (with the box) while it is in memory; after a restart only the stored flag is left.
+    const chop = this.alertChop.get(e.id) ?? { choppy: e.choppy, box: null, chop: e.features.chop_14, adx: e.features.adx_14, crosses50: e.features.crosses_50 };
+    this.alertChop.delete(e.id);
     return {
       eventId: e.id,
       symbol: e.symbol,
@@ -422,7 +435,7 @@ export class ForecastService {
       direction: e.direction,
       candleStart: e.candleStart,
       hidden: e.hidden,
-      html: renderForecast({ symbol: e.symbol, timeframe: e.timeframe, direction: e.direction, kind: 'confirmed', entry: e.entry, forecast: made.forecast, windowBars: made.windowBars, capBars: FORECAST_RULES[e.timeframe].capBars, confidence: made.confidence, chop })
+      html: renderForecast({ symbol: e.symbol, timeframe: e.timeframe, direction: e.direction, kind: 'confirmed', entry: e.entry, forecast: made.forecast, windowBars: made.windowBars, capBars: FORECAST_RULES[e.timeframe].capBars, confidence: made.confidence, chop, timeZone: s.monitoring.timeZone })
     };
   }
 
@@ -448,7 +461,7 @@ export class ForecastService {
     if (!f) return null;
     const made = this.forecastFor(symbol, tf, direction, f, s.signal.marginPct, now, s);
     if (!made) return null;
-    return renderForecast({ symbol, timeframe: tf, direction, kind: 'realtime', entry: price, forecast: made.forecast, windowBars: made.windowBars, capBars: FORECAST_RULES[tf].capBars, confidence: made.confidence, chop });
+    return renderForecast({ symbol, timeframe: tf, direction, kind: 'realtime', entry: price, forecast: made.forecast, windowBars: made.windowBars, capBars: FORECAST_RULES[tf].capBars, confidence: made.confidence, chop, timeZone: s.monitoring.timeZone });
   }
 
   private forecastFor(symbol: string, tf: Timeframe, direction: Direction, x: Features, margin: number, now: number, s: UserSettings): { forecast: Forecast; confidence: Confidence; windowBars: number } | null {
@@ -694,7 +707,7 @@ export class ForecastService {
     const rules = FORECAST_RULES[row.timeframe];
     const windowBars = windowBarsFor(s, row.timeframe);
     // Warm-up before the slice (EMA and ranks) and the run after it (labels), so slice edges change nothing.
-    const candles = this.db.candles(row.symbol, row.timeframe, from - (FEATURE_WARMUP_BARS + 50) * interval, to + (rules.capBars + windowBars + 1) * interval);
+    const candles = this.db.candles(row.symbol, row.timeframe, from - FEATURE_CANDLES * interval, to + (rules.capBars + windowBars + 1) * interval);
     const btc = new Map(this.db.candles(BTC_SYMBOL, row.timeframe, from - 30 * interval, to).map(c => [c.start, c.close]));
     for (const seg of contiguousSegments(candles, interval)) {
       const events = buildEvents(row.symbol, row.timeframe, seg, { marginPct: margin, periods: this.pair, btcCloseByStart: btc, windowBars, capBars: rules.capBars });

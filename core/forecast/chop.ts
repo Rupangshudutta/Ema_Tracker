@@ -4,7 +4,7 @@
 // followed by candles that all stay inside its high-low range. While that holds and the price is still inside the
 // range, the market is sideways, and an EMA 9/15 cross on the lower timeframe is likely noise inside that box.
 //
-//   higher timeframe   1m -> 15m, 3m/5m/15m -> 1h, 30m/1h -> 4h, 4h -> 1 day (UTC days)
+//   higher timeframe   3m/5m -> 15m, 15m/30m -> 1h, 1h -> 4h; none for 1m and 4h (see below)
 //   mother candle      one of the last `lookbackBars` closed higher candles whose range (high - low) is at least
 //                      `bigAtLeast` typical higher candles. A typical higher candle is the lower timeframe's ATR 14
 //                      (measured just before the mother started, so the big candle cannot raise its own bar) times
@@ -13,6 +13,12 @@
 //                      (wicks may poke out by `wickTolerance` of the range), at least `minInside` closed higher
 //                      candles have followed it, and the cross candle's close is inside the range.
 //
+// Chosen from the real-data study (scripts/chop-study.ts, Delta India, 8 busiest coins, 10 days of 1m to a year of
+// 1h, run on GitHub Actions 2026-12-23; numbers in README.md). The box works when its candle is about 2 to 4 alert
+// candles long: flagged 15m crosses then ran 1.57 ATR at the median against 2.24 for the rest (z -4.2). A box three
+// or more steps up says nothing (15m with a 4h box: z +0.1), and on 1m (5m or 15m box) and 4h (1 day box) no choice
+// separated the crosses (on 4h, crosses inside a daily box even ran further), so those two get no label.
+//
 // Everything is built from the lower-timeframe candles the alert already has (150 of them at a normal close), so the
 // check costs no extra Delta call. Higher candles are grouped on multiples of their length in epoch time (UTC), the
 // same way Delta and higherTimeframeSide() group them; a group with a missing lower candle is not used.
@@ -20,17 +26,15 @@ import { TIMEFRAME_MS, type Timeframe } from '../config/settings.ts';
 import type { Candle } from '../domain/candles.ts';
 import { atr } from './indicators.ts';
 
-const DAY_MS = 86_400_000;
-
-/** The higher timeframe each alert timeframe is checked on: label and length. */
-export const BOX_TIMEFRAME: Readonly<Record<Timeframe, { label: string; ms: number }>> = {
-  '1m': { label: '15m', ms: TIMEFRAME_MS['15m'] },
-  '3m': { label: '1h', ms: TIMEFRAME_MS['1h'] },
-  '5m': { label: '1h', ms: TIMEFRAME_MS['1h'] },
+/** The higher timeframe each alert timeframe is checked on (label and length); null = no sideways label. */
+export const BOX_TIMEFRAME: Readonly<Record<Timeframe, { label: string; ms: number } | null>> = {
+  '1m': null,
+  '3m': { label: '15m', ms: TIMEFRAME_MS['15m'] },
+  '5m': { label: '15m', ms: TIMEFRAME_MS['15m'] },
   '15m': { label: '1h', ms: TIMEFRAME_MS['1h'] },
-  '30m': { label: '4h', ms: TIMEFRAME_MS['4h'] },
+  '30m': { label: '1h', ms: TIMEFRAME_MS['1h'] },
   '1h': { label: '4h', ms: TIMEFRAME_MS['4h'] },
-  '4h': { label: '1d', ms: DAY_MS }
+  '4h': null
 };
 
 export interface BoxRules {
@@ -45,7 +49,7 @@ export interface BoxRules {
 }
 
 /** Defaults chosen from the real-data study in README.md ("Choppy market"). */
-export const BOX_RULES: BoxRules = { bigAtLeast: 1.5, minInside: 2, lookbackBars: 6, wickTolerance: 0.1 };
+export const BOX_RULES: BoxRules = { bigAtLeast: 1.5, minInside: 1, lookbackBars: 6, wickTolerance: 0.1 };
 
 /** The sideways box found at a cross: the mother candle and how many closed higher candles stayed inside it. */
 export interface SidewaysBox {
@@ -104,8 +108,8 @@ export function higherBars(candles: readonly Candle[], lowerMs: number, higherMs
  * The sideways box at the newest candle of `candles` (closed, contiguous, ascending; the newest is the cross candle),
  * or null when the market is not inside a mother candle's range.
  */
-export function sidewaysBox(candles: readonly Candle[], tf: Timeframe, rules: BoxRules = BOX_RULES, higher: { label: string; ms: number } = BOX_TIMEFRAME[tf]): SidewaysBox | null {
-  if (candles.length < 30) return null;
+export function sidewaysBox(candles: readonly Candle[], tf: Timeframe, rules: BoxRules = BOX_RULES, higher: { label: string; ms: number } | null = BOX_TIMEFRAME[tf]): SidewaysBox | null {
+  if (!higher || candles.length < 30) return null;
   const lowerMs = TIMEFRAME_MS[tf];
   const per = Math.round(higher.ms / lowerMs);
   const { bars, forming } = higherBars(candles, lowerMs, higher.ms);

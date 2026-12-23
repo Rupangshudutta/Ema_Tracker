@@ -109,7 +109,7 @@ export function renderForecast(t: ForecastText): string {
     `Reach ${up ? '+1%' : '−1%'}: <b>${share(f.reach1)}</b> · reach ${up ? '+2%' : '−2%'}: <b>${share(f.reach2)}</b>`,
     '',
     `🌊 Market: ${market}`,
-    `<i>From ${source}. Likely = median, range = middle half of similar past crosses.</i>`
+    `<i>From ${source}. Ranges are the middle half of them.</i>`
   ].join('\n');
 }
 
