@@ -1,0 +1,12 @@
+{
+    "theme": "default",
+    "flowchart": {
+        "htmlLabels": false,
+        "useMaxWidth": false,
+        "wrappingWidth": 320
+    },
+    "sequence": {
+        "useMaxWidth": false
+    },
+    "htmlLabels": false
+}

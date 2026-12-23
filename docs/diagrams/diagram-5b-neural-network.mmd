@@ -1,0 +1,13 @@
+flowchart TD
+  cron2["nn-experiment.yml<br/>Sun 22:30 UTC"] --> ne["scripts/nn-experiment.ts"]
+  ne --> dl["download: GET /api/forecast/export<br/>(same download as Diagram 5a)"]
+  dl --> te["toEvents"]
+  te --> rx["runExperiment"]
+  rx --> kr["knnRows: forecast as the bot would"]
+  rx --> ri["rawInputs, fitInputScaler, scaleInputs"]
+  rx --> tm["trainModel then trainNet"]
+  tm --> tn["initNet, seeded, forward, backward,<br/>exampleGradient, lossAndGrad, meanLoss"]
+  rx --> pn["predictNn"]
+  rx --> sco["scores, verdicts"]
+  sco --> sum2["job summary"]
+  sco -- "passes, with --apply" --> upn["PUT /api/forecast/neural then neuralFor, correctForecast"]

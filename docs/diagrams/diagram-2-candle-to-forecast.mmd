@@ -1,0 +1,36 @@
+sequenceDiagram
+  participant E as Engine
+  participant C as chop.ts / service.chopInfo
+  participant M as messages.ts
+  participant S as ForecastService
+  participant D as ForecastDb
+  participant F as features.ts + indicators.ts
+  participant K as model.ts
+  participant R as render.ts
+  participant O as outbox / Telegram
+  E->>E: processSeries: evaluateConfirmed finds the cross
+  E->>C: safeChop then chopInfo(candles, tf, pair, margin)
+  C->>C: sidewaysBox: higherBars, atr (decides the label)
+  C->>C: choppiness, adx, replayCrosses (information)
+  E->>M: renderAlert: chopLine, boxWords
+  M->>O: alert queued and sent
+  E->>S: recordClose(candles, crosses, margin, chop)
+  Note over E,S: alerts are out, forecast work runs in its own wake-up
+  E->>E: forecastWake then makeForecasts
+  E->>S: makeForecasts then forecastJob (one piece per run)
+  S->>D: storeClose: putCandles, saveSeries
+  S->>S: insertLiveEvent
+  S->>D: lastCandles(900)
+  S->>F: replayCrosses, seriesIndicators, featuresAt
+  S->>S: prevRunMfe: runMfe (or previousEvent + candles)
+  S->>D: btcRet20 reads BTC candles
+  S->>D: insertEvent (open run, readyAt)
+  S->>D: unforecastedLive
+  S->>S: warm then cached: doneEvents, pooledEvents
+  S->>S: forecastFor: modelFor (tuned or DEFAULT_MODEL)
+  S->>K: forecast: combine, neighbourWeights, scalerFor, fitScaler, weightedQuantiles
+  S->>S: confidence: parseEval, confidenceOf
+  S->>D: insertForecast
+  S->>R: renderForecast: fmtSpan, boxWords
+  S-->>E: ForecastNote
+  E->>O: enqueueForecastNote (a reply to the alert), deliverNow

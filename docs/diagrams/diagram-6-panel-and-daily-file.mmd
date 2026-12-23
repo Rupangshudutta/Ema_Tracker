@@ -1,0 +1,12 @@
+flowchart LR
+  app["Forecast models panel<br/>(forecastapp.ts)"] --> get["GET /api/forecast"]
+  get --> fapi["http.ts forecastApi"] --> panel["Engine.forecastPanel"]
+  panel --> st["ForecastService.status:<br/>eventCounts, recentInside, lastForecastAt"]
+  panel --> ts["tuningStatus: modelFor"]
+  fapi --> fm["Engine.forecastModel then detail:<br/>modelCounts, doneEvents, runStats,<br/>recentEvents, recentForecasts"]
+  app --> post["POST /api/forecast"] --> upd["Engine.updateSettings<br/>(Forecast, Hide choppy, realtime,<br/>windows, model on/off)"]
+  post --> rt["Engine.resetForecastTuning then resetTuning"]
+  upd --> se["ForecastService.setEnabled"]
+  bot["bot.ts /settings buttons fc, hc, aa"] --> upd
+  rep["Engine.dailyReportIfDue"] --> csv["ForecastService.dailyCsv:<br/>db.scored, csvRow, csvField"]
+  csv --> doc["report line + CSV file reply"]

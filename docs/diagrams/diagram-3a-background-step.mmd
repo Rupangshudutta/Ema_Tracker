@@ -1,0 +1,13 @@
+flowchart TD
+  wake["Engine.forecastWake"] --> fstep["Engine.forecastStep"] --> step["ForecastService.step"]
+  step --> rows["series rows: allSeries, seriesRow, saveSeries"]
+  step --> lp["labelPass"]
+  lp --> ready["db.readyEvents"]
+  lp --> meas["measure"] --> mc["db.candles, contiguousSegments,<br/>replayCrosses, labelCross"]
+  lp --> setl["db.setLabels / retryLater"]
+  lp --> sif["scoreIfForecast"] --> sc["db.forecastOf, rangeLoss, db.score"]
+  step --> quiet["topUp for BTC and coins with open runs"] --> put1["client.candles, db.putCandles"]
+  step --> hist["history turn: backfillPage"] --> put2["client.candles, closedOnly, db.putCandles, db.oldestStart"]
+  step --> mw["modelWork<br/>(continued in Diagram 3b)"]
+  wake -. "daily" .-> prune["prune: pruneUnwatched, trimBefore"]
+  wake -. "limits" .-> pause["Engine.forecastPaused then dropQueued"]
