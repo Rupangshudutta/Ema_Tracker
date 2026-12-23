@@ -13,7 +13,7 @@ import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { isTimeframe, TIMEFRAMES, type Timeframe } from '../core/config/settings.ts';
 import { checkModelConfig, type ModelConfig } from '../core/forecast/config.ts';
 import { runExperiment, type ExperimentResult } from '../core/forecast/experiment.ts';
-import { DEFAULT_BASE_URL, arg, download, fail, toEvents, type Download } from './forecast-data.ts';
+import { arg, baseUrlFromArgs, download, fail, toEvents, type Download } from './forecast-data.ts';
 
 const key = process.env.FORECAST_API_KEY?.trim() ?? '';
 const input = arg('input');
@@ -21,8 +21,7 @@ if (!input && !key) {
   console.log('nn-experiment: FORECAST_API_KEY is not set, so there is nothing to download. Add it as a repository secret and a Worker secret (README, Forecast tuning).');
   process.exit(0);
 }
-const baseUrl = (arg('base-url') ?? process.env.FORECAST_BASE_URL?.trim() ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
-if (!/^https:\/\//.test(baseUrl)) fail('the base URL must start with https://');
+const baseUrl = baseUrlFromArgs();
 const whole = (name: string, fallback: number, max: number): number => {
   const v = Number(arg(name) ?? fallback);
   if (!Number.isInteger(v) || v < 1 || v > max) fail(`--${name} must be a whole number from 1 to ${max}`);

@@ -16,7 +16,7 @@ import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { isTimeframe, TIMEFRAMES, type Timeframe } from '../core/config/settings.ts';
 import { DEFAULT_MODEL, checkModelConfig, type ModelConfig } from '../core/forecast/config.ts';
 import { tuneTimeframe, type TuneResult } from '../core/forecast/tune.ts';
-import { DEFAULT_BASE_URL, arg, download, fail, flag, toEvents, type Download } from './forecast-data.ts';
+import { arg, baseUrlFromArgs, download, fail, flag, toEvents, type Download } from './forecast-data.ts';
 
 /** Fewer finished crosses than this on a timeframe (all coins) are not worth tuning yet. */
 const MIN_EVENTS = 200;
@@ -53,8 +53,7 @@ if (!input && !key) {
   process.exit(0);
 }
 if (apply && !key) fail('--apply needs FORECAST_API_KEY');
-const baseUrl = (arg('base-url') ?? process.env.FORECAST_BASE_URL?.trim() ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
-if (!/^https:\/\//.test(baseUrl)) fail('the base URL must start with https://');
+const baseUrl = baseUrlFromArgs();
 const wanted = (arg('timeframes')?.split(',') ?? [...TIMEFRAMES]).filter(isTimeframe) as Timeframe[];
 const minutes = Number(arg('minutes') ?? 60);
 if (!(minutes > 0)) fail('--minutes must be above 0');
