@@ -29,6 +29,9 @@ export interface BuildOptions {
   btcCloseByStart?: ReadonlyMap<number, number>;
   windowBars?: number;
   capBars?: number;
+  /** Only crosses whose candle starts in [fromStart, toStart] become events (replay slices; the rest is context). */
+  fromStart?: number;
+  toStart?: number;
 }
 
 export function buildEvents(symbol: string, timeframe: Timeframe, candles: readonly Candle[], opts: BuildOptions): ForecastEvent[] {
@@ -41,6 +44,7 @@ export function buildEvents(symbol: string, timeframe: Timeframe, candles: reado
 
   for (let n = 0; n < crosses.length; n++) {
     const c = crosses[n]!;
+    if (c.candleStart < (opts.fromStart ?? Number.NEGATIVE_INFINITY) || c.candleStart > (opts.toStart ?? Number.POSITIVE_INFINITY)) continue;
     let nextOpposite: number | null = null;
     for (let m = n + 1; m < crosses.length; m++) {
       if (crosses[m]!.direction !== c.direction) {

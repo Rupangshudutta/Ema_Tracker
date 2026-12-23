@@ -40,7 +40,7 @@ describe('engine: choppy market (owner-approved)', () => {
     const engine = makeEngine(w);
     await runUntil(w, engine, START + 12 * HOUR);
     const confirmed = w.sent().filter(t => CONFIRMED.test(t));
-    const sideways = confirmed.filter(t => /⚠️ Market: sideways, inside the big 1h candle of \d\d:\d\d \([\d.]+ to [\d.]+\) for \d candles/.test(t));
+    const sideways = confirmed.filter(t => /⚠️ Market: sideways, inside the big 1h candle of \d+ [A-Z][a-z]+ \d\d:\d\d \([\d.]+ to [\d.]+\) for \d candles/.test(t));
     assert.ok(sideways.length > 0, 'crosses inside the box carry the sideways line');
     assert.ok(sideways.length < confirmed.length, 'crosses outside a box carry no line');
   });

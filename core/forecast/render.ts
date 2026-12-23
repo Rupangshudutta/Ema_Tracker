@@ -32,13 +32,14 @@ export function fmtSpan(ms: number): string {
   return h % 24 ? `${d} d ${h % 24} h` : `${d} d`;
 }
 
-/** "13:00" for an intraday box, "21 Dec" for a daily one, in the owner's time zone. */
+/** "23 Dec 13:00" in the owner's time zone (with the day: a 4h box can be from yesterday). */
 function boxTime(b: SidewaysBox, timeZone: string): string {
-  const opts: Intl.DateTimeFormatOptions = b.timeframe === '1d' ? { timeZone: 'UTC', day: 'numeric', month: 'short' } : { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
-  return new Intl.DateTimeFormat('en-GB', opts).format(b.start);
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone, day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(b.start);
+  const v = (t: string): string => parts.find(p => p.type === t)?.value ?? '';
+  return `${v('day')} ${v('month')} ${v('hour')}:${v('minute')}`;
 }
 
-/** What the box says, in plain words: "inside the big 1h candle of 13:00 (0.512 to 0.538) for 3 candles". */
+/** What the box says, in plain words: "inside the big 1h candle of 23 Dec 13:00 (0.512 to 0.538) for 3 candles". */
 export function boxWords(b: SidewaysBox, timeZone: string): string {
   return `inside the big ${b.timeframe} candle of ${boxTime(b, timeZone)} (${price(b.low)} to ${price(b.high)}) for ${b.inside} candle${b.inside === 1 ? '' : 's'}`;
 }

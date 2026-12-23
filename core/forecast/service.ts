@@ -44,6 +44,11 @@ const CACHE_MS = 15 * 60_000;
 const COUNTS_CACHE_MS = 10 * 60_000;
 /** Candle history of coins that have not been watched for this long is deleted (their events stay). */
 const PRUNE_AFTER_MS = 180 * DAY_MS;
+/**
+ * How replayed runs are built. Raise it when that changes, and every series is replayed once to refresh its stored
+ * runs. 2 (2026-12-23): sideways-box flag, prev_run_mfe from candles, 900 warm-up candles.
+ */
+export const REPLAY_VERSION = 2;
 /** Live crosses older than this get no forecast any more (the alert is long gone). */
 const FORECAST_WITHIN_MS = 30 * 60_000;
 
@@ -80,6 +85,8 @@ export interface CloseCross {
   close: number;
   /** The alert was not sent (Hide choppy alerts). The cross is still learned from and its forecast still scored. */
   hidden: boolean;
+  /** The sideways reading at this cross's own candle (else the close's reading is used). */
+  chop?: ChopInfo | null;
 }
 
 export interface ForecastNote {
@@ -305,7 +312,7 @@ export class ForecastService {
     row.lastStart = Math.max(row.lastStart ?? 0, closed[closed.length - 1]!.start);
     row.lastWatched = now;
     this.db.saveSeries(row, now);
-    for (const c of crosses) this.pending.push({ symbol, tf, cross: c, marginPct, chop });
+    for (const c of crosses) this.pending.push({ symbol, tf, cross: c, marginPct, chop: c.chop !== undefined ? c.chop : chop });
   }
 
   /** True while closes or crosses wait (the engine then asks for another run soon). */
@@ -535,6 +542,17 @@ export class ForecastService {
       rows.push(row);
     }
 
+    // Once after an update that changes how replayed runs are built, every series is replayed again (the stored
+    // runs are refreshed in place, nothing is deleted).
+    if (this.db.replayVersion() !== REPLAY_VERSION) {
+      for (const r of this.db.allSeries()) {
+        r.replayTo = null;
+        this.db.saveSeries(r, now);
+      }
+      this.db.setReplayVersion(REPLAY_VERSION);
+      for (const r of rows) r.replayTo = null;
+    }
+
     report.labelled = this.labelPass(s, now, 5);
 
     // Series that get no live candles are kept current first (one small call each, every candle at most):
@@ -710,14 +728,16 @@ export class ForecastService {
     const candles = this.db.candles(row.symbol, row.timeframe, from - FEATURE_CANDLES * interval, to + (rules.capBars + windowBars + 1) * interval);
     const btc = new Map(this.db.candles(BTC_SYMBOL, row.timeframe, from - 30 * interval, to).map(c => [c.start, c.close]));
     for (const seg of contiguousSegments(candles, interval)) {
-      const events = buildEvents(row.symbol, row.timeframe, seg, { marginPct: margin, periods: this.pair, btcCloseByStart: btc, windowBars, capBars: rules.capBars });
+      const events = buildEvents(row.symbol, row.timeframe, seg, { marginPct: margin, periods: this.pair, btcCloseByStart: btc, windowBars, capBars: rules.capBars, fromStart: from, toStart: to });
       for (const e of events) {
-        if (e.candleStart < from || e.candleStart > to) continue;
         const labels: StoredLabels | null = e.labels ? { ...e.labels, windowBars } : null;
         const id = eventId(e.symbol, e.timeframe, e.candleStart, e.direction);
         const readyAt = e.candleStart + readyAfterBars(rules.capBars, windowBars) * interval;
-        if (!this.db.insertEvent({ ...e, labels, id, marginPct: margin, source: 'replay', hidden: false, choppy: e.choppy ?? false, status: labels ? 'done' : 'open', readyAt }, now) && labels) {
-          this.db.updateWindowLabels(id, labels);
+        const choppy = e.choppy ?? false;
+        if (!this.db.insertEvent({ ...e, labels, id, marginPct: margin, source: 'replay', hidden: false, choppy, status: labels ? 'done' : 'open', readyAt }, now)) {
+          // Already stored (a live cross, or an earlier replay): bring its features and sideways flag up to date.
+          if (labels) this.db.updateWindowLabels(id, labels);
+          this.db.refreshEvent(id, e.features, choppy);
         }
       }
     }

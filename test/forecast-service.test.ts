@@ -13,7 +13,7 @@ import { eventId, ForecastDb } from '../core/forecast/db.ts';
 import { FEATURE_NAMES } from '../core/forecast/config.ts';
 import { replayCrosses } from '../core/forecast/events.ts';
 import { csvField, renderForecast } from '../core/forecast/render.ts';
-import { BTC_SYMBOL, chopInfo, ForecastService } from '../core/forecast/service.ts';
+import { BTC_SYMBOL, chopInfo, ForecastService, REPLAY_VERSION } from '../core/forecast/service.ts';
 import type { TelegramResult } from '../core/notify/telegram.ts';
 import { Store } from '../core/store/store.ts';
 import { openSqlite } from '../runtimes/docker/sqlite.ts';
@@ -257,6 +257,32 @@ describe('background work order', () => {
   });
 });
 
+describe('replay after an update (REPLAY_VERSION)', () => {
+  it('replays every series once and refreshes stored runs in place: features and sideways flag', async () => {
+    const coin = ohlc(walk(3000, 11));
+    const btc = ohlc(walk(3000, 5));
+    const end = coin[coin.length - 1]!.start + MIN15;
+    const { service, db, store } = setup();
+    const delta = fakeDelta({ SYNUSD: coin, [BTC_SYMBOL]: btc });
+    const watched = new Map([['SYNUSD', ['15m' as const]]]);
+    for (let i = 0; i < 40; i++) await service.step(delta.client, watched, settings(), end, 10, 5);
+    assert.equal(db.replayVersion(), REPLAY_VERSION);
+    const done = db.doneEvents('SYNUSD', '15m', 'up', 0.05);
+    const e = done[done.length - 1]!;
+    assert.ok(Number.isFinite(e.features.prev_run_mfe));
+    const id = eventId(e.symbol, e.timeframe, e.candleStart, e.direction);
+    // Make it look like a run stored by older code: the old flag and an empty previous-run feature.
+    store.sql.run("UPDATE fc_event SET choppy = 1, features = json_set(features, '$[2]', NULL) WHERE id = ?", id);
+    store.sql.run("UPDATE meta SET value = '1' WHERE key = 'fc_replay_version'");
+    for (let i = 0; i < 40; i++) await service.step(delta.client, watched, settings(), end, 10, 5);
+    const after = db.event(id)!;
+    assert.equal(after.choppy, e.choppy, 'flag back to what the sideways rule says');
+    assert.ok(Math.abs(after.features.prev_run_mfe - e.features.prev_run_mfe) < 1e-6, 'feature rebuilt');
+    assert.equal(db.replayVersion(), REPLAY_VERSION);
+    assert.equal(db.doneEvents('SYNUSD', '15m', 'up', 0.05).length, done.length, 'nothing deleted or doubled');
+  });
+});
+
 describe('choppy label and forecast text', () => {
   it('reads the sideways box at the alert and keeps the old readings as information only', () => {
     const flat = ohlc(Array.from({ length: 200 }, (_, i) => 100 + Math.sin(i / 2) * 0.3));
@@ -281,7 +307,7 @@ describe('choppy label and forecast text', () => {
     assert.doesNotMatch(plain, /choppy|sideways|Market:/);
     const box = { timeframe: '1h', start: Date.UTC(2026, 0, 1, 7, 30), high: 103.2, low: 100.8, size: 3.1, inside: 3 };
     const chop = renderAlert('abc', { ...base, chop: { choppy: true, box, chop: 66, adx: 14, crosses50: 5 } }, { timeZone: 'Asia/Kolkata', lateMs: 0 });
-    assert.match(chop, /⚠️ Market: sideways, inside the big 1h candle of 13:00 \(100\.8 to 103\.2\) for 3 candles/, 'clock time in the owner\'s time zone');
+    assert.match(chop, /⚠️ Market: sideways, inside the big 1h candle of 1 Jan 13:00 \(100\.8 to 103\.2\) for 3 candles/, 'clock time in the owner\'s time zone');
     assert.equal(chop.replace(/\n⚠️ Market: sideways[^\n]*/, ''), plain);
     assert.match(alertLine({ ...base, chop: { choppy: true, box, chop: 66, adx: 14, crosses50: 5 } }), /⚠️ choppy$/);
     // A reading stored before this rule (no box) still renders.

@@ -274,11 +274,11 @@ And the flagged crosses did not move less than the rest (15m: median max run 2.1
 rest), so the label carried no information.
 
 **The owner's rule in exact terms** (`sidewaysBox()` in `core/forecast/chop.ts`): on a higher timeframe, one of the
-last 6 closed candles is a big ("mother") candle, at least 1.5 typical candles long (a typical higher candle is the
+last 6 closed candles (not the newest, since one has to close after it) is a big ("mother") candle, at least 1.5 typical candles long (a typical higher candle is the
 lower timeframe's ATR 14 just before it, times √(lower candles per higher candle)); every higher candle since has
 stayed inside its high-low range (wicks may poke out by 10% of the range, closes may not), at least one has closed,
 and the cross candle's close is inside the range. The alert then reads
-`⚠️ Market: sideways, inside the big 1h candle of 13:00 (100.8 to 103.2) for 3 candles`. Higher candles are built from
+`⚠️ Market: sideways, inside the big 1h candle of 23 Dec 13:00 (100.8 to 103.2) for 3 candles`. Higher candles are built from
 the 150 candles the alert already has (`higherBars()`), so the label costs no extra Delta call.
 
 **What the study showed** (z is a Mann-Whitney score of flagged against the other crosses' max run; below −2 is
@@ -333,13 +333,18 @@ GitHub Actions re-tunes weekly and uploads only proven improvements (`applyTunin
 | Candles missing for a run | Tried again later; after 2 days it is marked stopped |
 | Tuned setting arrives | Checked field by field (`checkModelConfig()`, `parseTuned()`); the model's test starts again with it |
 | Realtime forecasts on | A rougher forecast from the last closed candle; not stored or scored |
+| Update that changes how runs are built | `REPLAY_VERSION` in `service.ts` goes up; every series is replayed once and its stored runs get the new features and sideways flag in place (`refreshEvent()`), nothing is deleted. Version 2 came with the sideways rule |
+| Several crosses in one fetch (catch-up after an outage) | Each cross is judged sideways at its own candle, not at the newest one |
+| Sideways reading stored by the old rule | Not used after the update; the next close stores a new one (realtime alerts use the stored reading between closes) |
 
 **Base checks done on 2026-12-23** (all in this repository's tests): live features now equal replay features for the
 same cross (`test/forecast-service.test.ts` compares all 16). Two differences were fixed: `prev_run_mfe` was empty on
 almost every live cross (it waited for the previous run's window to finish) while replay had it, which taught the
 tuner and the network a pattern that never shows up live; and the EMA 200 side differed on about 3% of crosses because
 live features read only 320 candles (now 900, in replay too). A past cross with no usable ATR no longer counts as
-reaching +1%.
+reaching +1%. The extra warm-up costs a replay slice about 0.9 ms more CPU (2.5 to 3 ms measured on a test machine,
+not on Cloudflare); replay slices now build only the crosses they store. If Cloudflare ever reports exceeded CPU,
+lower `REPLAY_SLICE` in `service.ts`.
 
 ### Diagram 1: how the AI part fits in and learns
 
