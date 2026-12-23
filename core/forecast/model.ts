@@ -35,6 +35,21 @@ export interface Forecast {
   ownShare: number;
   /** Neighbours used from the coin's own history (newest first by weight). */
   neighbours: number;
+  /** Which model made it (set by the forecast service; absent in stored forecasts from before 2026-12-23). */
+  model?: ForecastModelInfo;
+  /**
+   * What the other model said, when a neural network is stored for this timeframe: the plain forecast when the
+   * network made this one, the network's when it did not. Kept with the forecast so the daily report can compare
+   * the two on the same crosses once their runs finish.
+   */
+  shadow?: { neural: boolean; maxRun: Range; reach1: number };
+}
+
+export interface ForecastModelInfo {
+  /** The weekly tuner's setting (true) or the default setting of the nearest-neighbour model. */
+  tuned: boolean;
+  /** Share of the neural network's correction used (null: the network was not used). */
+  neural: number | null;
 }
 
 export interface Scaler {

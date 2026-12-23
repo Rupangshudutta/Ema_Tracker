@@ -147,7 +147,11 @@ passes only if the network is 3% or more better in each of the 3 months, on 300 
 uploads it (`PUT /api/forecast/neural`, one timeframe per call, about 80 KB); the Worker checks its shape and the same
 gate again before storing it. The bot uses it only while **Neural network** is on in the Forecast models panel (off by
 default); timeframes without a network keep the plain forecast, and the panel's Neural network section has a Remove
-button per timeframe. Run by hand from the Actions tab (Neural network experiment, untick "Upload" to only test), or
+button per timeframe. Each forecast reply ends with a 🧠 Model line (nearest neighbours with the default or tuned
+setting, or the neural network on top of them). Wherever a timeframe has a network, the other model's answer is kept
+beside each forecast, switch on or off, and the 9 AM report adds "network vs plain on N: average error X vs Y" for the
+crosses that finished since the last report; the CSV gets model, other_model and other_max_run_likely columns at the
+end. Run by hand from the Actions tab (Neural network experiment, untick "Upload" to only test), or
 `FORECAST_API_KEY=... node scripts/nn-experiment.ts` (add `--apply` to upload, `--input=crosses.json` for a download
 saved by the tuner).
 
