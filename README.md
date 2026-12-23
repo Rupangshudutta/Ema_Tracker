@@ -81,6 +81,7 @@ with all coins as a fallback while a coin has fewer than 30 past crosses). Each 
 | Forecast | Settings button, or the panel | On: history downloads in the background (12 months for 15m and up, 90 days for 1m to 5m), each watched coin and timeframe gets a model, and each CONFIRMED alert gets its forecast as a reply. Off: all forecast work stops |
 | Hide choppy alerts | Settings button, or the panel | On: CONFIRMED and REALTIME alerts in a choppy market are not sent (still stored, learned from and counted). A realtime alert that was sent always gets its result. Off: they carry a ⚠️ Market: sideways line (see [Sideways (choppy) market label](#sideways-choppy-market-label)) |
 | Auto add | Settings button | Off: only coins you add join the watchlist |
+| Realtime alerts | Settings button | Works with Forecast on or off. On by default. Off: no REALTIME, REALTIME CANCELLED or NOT CONFIRMED messages reach Telegram, only CONFIRMED alerts (crosses are still tracked). A realtime alert sent before you switched it off still gets its result |
 | Realtime forecasts | Panel | Also reply to REALTIME alerts (rougher; not scored). Off by default |
 | Fixed window | Panel | Candles per timeframe for the window part of the forecast (1 to 300). A change replays the history with the new window |
 | Model on/off | Panel | Switch one coin and timeframe off: no forecasts or new history for it (BTCUSD history still loads as the other coins' market data) |
@@ -157,7 +158,7 @@ saved by the tuner).
 
 How it all fits together, with diagrams: [Prediction system: architecture](#prediction-system-architecture). Code in `core/forecast`; requirements in issue #4; every setting in [docs/SETTINGS_REFERENCE.md](docs/SETTINGS_REFERENCE.md).
 
-**Before a rollback to older code**: turn Forecast off and Auto add on first. Older code does not know those settings
+**Before a rollback to older code**: turn Forecast off, and Auto add and Realtime alerts on, first. Older code does not know those settings
 and would fall back to all-default settings until they are back at their defaults. Its tables are simply ignored.
 
 ## Prediction system: architecture

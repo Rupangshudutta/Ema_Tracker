@@ -167,6 +167,16 @@ describe('HTTP routes', () => {
     assert.equal(engine.settings().forecast.enabled, false);
     await engine.handleTelegramUpdate(callback('fc', 999));
     assert.equal(engine.settings().forecast.enabled, false, 'a stranger cannot change it');
+    // Realtime alerts switch (2026-12-23); Cancel notes and Realtime alerts leave each other alone.
+    await engine.handleTelegramUpdate(callback('ra'));
+    assert.deepEqual(engine.settings().realtime, { alerts: false, cancelNotes: true });
+    await engine.handleTelegramUpdate(callback('cn'));
+    assert.deepEqual(engine.settings().realtime, { alerts: false, cancelNotes: false });
+    await engine.handleTelegramUpdate(callback('ra', 999));
+    assert.equal(engine.settings().realtime.alerts, false, 'a stranger cannot change it');
+    await engine.handleTelegramUpdate(callback('ra'));
+    await engine.handleTelegramUpdate(callback('cn'));
+    assert.deepEqual(engine.settings().realtime, { alerts: true, cancelNotes: true });
   });
 
   it('mini app API: lists coins and saves ticks for the admin only', async () => {
