@@ -535,11 +535,18 @@ export class ForecastService {
   private forecastFor(symbol: string, tf: Timeframe, direction: Direction, x: Features, margin: number, now: number, s: UserSettings): { forecast: Forecast; confidence: Confidence; windowBars: number } | null {
     const own = this.cached(`own|${symbol}|${tf}|${direction}|${margin}`, now, () => this.db.doneEvents(symbol, tf, direction, margin, OWN_LIMIT));
     const pooled = this.cached(`pool|${symbol}|${tf}|${direction}|${margin}`, now, () => this.db.pooledEvents(tf, direction, margin, symbol, POOL_LIMIT));
-    const knn = forecast(own, pooled, x, now, this.modelFor(tf, margin));
+    const cfg = this.modelFor(tf, margin);
+    const knn = forecast(own, pooled, x, now, cfg);
     if (!knn) return null;
-    // With the Neural network switch on, a timeframe whose network passed its test gets the network's correction.
-    const nn = s.forecast.neural ? this.neuralFor(tf, margin) : null;
-    const f = (nn && correctForecast(nn.model, nn.blend, knn, x, tf, direction)) ?? knn;
+    const tuned = cfg !== DEFAULT_MODEL;
+    // A timeframe whose network passed its test gets the network's correction while the Neural network switch is
+    // on. Either way the other model's answer is kept beside it, for the daily report's comparison.
+    const nn = this.neuralFor(tf, margin);
+    const corrected = nn ? correctForecast(nn.model, nn.blend, knn, x, tf, direction) : null;
+    const f: Forecast =
+      corrected && nn && s.forecast.neural
+        ? { ...corrected, model: { tuned, neural: nn.blend }, shadow: { neural: false, maxRun: knn.maxRun, reach1: knn.reach1 } }
+        : { ...knn, model: { tuned, neural: null }, ...(corrected ? { shadow: { neural: true, maxRun: corrected.maxRun, reach1: corrected.reach1 } } : {}) };
     return { forecast: f, confidence: this.confidence(symbol, tf, direction), windowBars: windowBarsFor(s, tf) };
   }
 
@@ -864,7 +871,15 @@ export class ForecastService {
         runCapped: labels.runCapped,
         inside: labels.mfePct >= fc.maxRun.p25 && labels.mfePct <= fc.maxRun.p75,
         loss: rangeLoss(labels.mfePct, fc.maxRun),
-        sameWindow: body.windowBars === labels.windowBars
+        sameWindow: body.windowBars === labels.windowBars,
+        // The comparison for the daily report: the network's error and the plain forecast's on the same cross.
+        ...(fc.shadow
+          ? {
+              nnLoss: rangeLoss(labels.mfePct, fc.shadow.neural ? fc.shadow.maxRun : fc.maxRun),
+              plainLoss: rangeLoss(labels.mfePct, fc.shadow.neural ? fc.maxRun : fc.shadow.maxRun),
+              nnUsed: !fc.shadow.neural
+            }
+          : {})
       },
       now
     );
@@ -1224,25 +1239,40 @@ export class ForecastService {
       csvRow([
         'alert_candle', 'symbol', 'timeframe', 'side', 'kind', 'confidence', 'choppy', 'alert_hidden', 'entry',
         'forecast_max_run_low', 'forecast_max_run_likely', 'forecast_max_run_high', 'actual_max_run', 'inside_range',
-        'forecast_window_close', 'actual_window_close', 'window_bars', 'forecast_bars_likely', 'actual_bars', 'run_capped', 'scored_at'
+        'forecast_window_close', 'actual_window_close', 'window_bars', 'forecast_bars_likely', 'actual_bars', 'run_capped', 'scored_at',
+        // Added 2026-12-23 at the end, so older columns keep their place.
+        'model', 'other_model', 'other_max_run_likely'
       ])
     ];
     let inside = 0;
+    const cmp = { n: 0, nn: 0, plain: 0 };
+    const modelName = (f: Forecast | undefined): string => (!f?.model ? '' : f.model.neural !== null ? 'network' : f.model.tuned ? 'nearest-neighbour (tuned)' : 'nearest-neighbour');
     for (const r of rows) {
       const [symbol, tf, start, dir] = r.eventId.split('|');
       const body = JSON.parse(r.body) as { entry: number; windowBars: number; forecast: Forecast } | null;
-      const sc = JSON.parse(r.score) as { maxRun: number; windowClose: number; runBars: number; runCapped: boolean; inside: boolean };
+      const sc = JSON.parse(r.score) as { maxRun: number; windowClose: number; runBars: number; runCapped: boolean; inside: boolean; nnLoss?: number; plainLoss?: number };
       if (sc.inside) inside++;
+      if (Number.isFinite(sc.nnLoss) && Number.isFinite(sc.plainLoss)) {
+        cmp.n++;
+        cmp.nn += sc.nnLoss!;
+        cmp.plain += sc.plainLoss!;
+      }
+      const shadow = body?.forecast.shadow;
       lines.push(
         csvRow([
           when(Number(start)), symbol, tf, dir === 'up' ? 'bullish' : 'bearish', r.kind, r.confidence, r.choppy ? 'yes' : 'no', r.hidden ? 'yes' : 'no', body?.entry,
           body?.forecast.maxRun.p25, body?.forecast.maxRun.p50, body?.forecast.maxRun.p75, sc.maxRun, sc.inside ? 'yes' : 'no',
-          body?.forecast.windowClose.p50, sc.windowClose, body?.windowBars, body?.forecast.runBars.p50, sc.runBars, sc.runCapped ? 'yes' : 'no', when(r.scoredAt)
+          body?.forecast.windowClose.p50, sc.windowClose, body?.windowBars, body?.forecast.runBars.p50, sc.runBars, sc.runCapped ? 'yes' : 'no', when(r.scoredAt),
+          modelName(body?.forecast), shadow ? (shadow.neural ? 'network' : 'nearest-neighbour') : '', shadow?.maxRun.p50
         ])
       );
     }
+    // The network against the plain forecast on the same finished crosses (lower average error is better).
+    const vs = cmp.n
+      ? ` · network vs plain on ${cmp.n}: average error ${(cmp.nn / cmp.n).toFixed(2)} vs ${(cmp.plain / cmp.n).toFixed(2)} (network ${cmp.plain > 0 ? `${Math.abs(100 * (1 - cmp.nn / cmp.plain)).toFixed(1)}% ${cmp.nn <= cmp.plain ? 'better' : 'worse'}` : 'even'})`
+      : '';
     const summary = rows.length
-      ? `Forecasts: ${rows.length} checked since the last report · ${Math.round((100 * inside) / rows.length)}% landed inside the likely range (about 50% is honest)`
+      ? `Forecasts: ${rows.length} checked since the last report · ${Math.round((100 * inside) / rows.length)}% landed inside the likely range (about 50% is honest)${vs}`
       : 'Forecasts: none finished since the last report';
     return { summary, csv: `${lines.join('\r\n')}\r\n`, rows: rows.length };
   }

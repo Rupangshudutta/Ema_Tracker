@@ -4,7 +4,7 @@ import type { Direction } from '../domain/signal.ts';
 import { escapeHtml } from '../notify/telegram.ts';
 import type { Confidence } from './evaluate.ts';
 import type { SidewaysBox } from './chop.ts';
-import type { Forecast } from './model.ts';
+import type { Forecast, ForecastModelInfo } from './model.ts';
 
 export interface ChopInfo {
   /** Sideways market: the price is inside a big higher-timeframe candle's range (core/forecast/chop.ts). */
@@ -110,8 +110,15 @@ export function renderForecast(t: ForecastText): string {
     `Reach ${up ? '+1%' : '−1%'}: <b>${share(f.reach1)}</b> · reach ${up ? '+2%' : '−2%'}: <b>${share(f.reach2)}</b>`,
     '',
     `🌊 Market: ${market}`,
+    ...(f.model ? [`🧠 Model: ${modelWords(f.model)}`] : []),
     `<i>From ${source}. Ranges are the middle half of them.</i>`
   ].join('\n');
+}
+
+/** The model line of a forecast reply (owner-approved, 2026-12-23). */
+function modelWords(m: ForecastModelInfo): string {
+  const base = `nearest neighbours (${m.tuned ? 'tuned' : 'default'} setting)`;
+  return m.neural === null ? base : `neural network on ${base}, ${share(m.neural)} of its correction`;
 }
 
 /** One CSV field: quoted when it holds a comma, quote or line break (RFC 4180). */
