@@ -244,14 +244,16 @@ nearest-neighbour settings per timeframe on the third quarter of each coin's cro
 `score()`, `neighbours()`, `featureToggles()`, `bestBandScale()`) and judges the winner once on the newest quarter. It is
 uploaded only if it beats the setting in use by 2% or more on 100+ crosses with an honest band.
 
-**3. Neural network experiment (offline, report only).** `core/forecast/nn.ts`: a 32 → 32 → 16 → 8 network (ReLU,
+**3. Neural network (trained offline, used only when switched on).** `core/forecast/nn.ts`: a 32 → 32 → 16 → 8 network (ReLU,
 AdamW, early stopping, 5 random starts averaged) that reads the 16 features, two "missing" flags, the timeframe, the
 side and the nearest-neighbour forecast itself (`rawInputs()`), and outputs a corrected max run and window close
 (median and band, in ATR units) and the ±1%/±2% chances. Trained with the same pinball loss (`lossAndGrad()`,
 `trainNet()`, `trainModel()`). `runExperiment()` (`core/forecast/experiment.ts`) trains month by month only on runs
 finished before each test month, picks how much of the correction to blend in on held-back history, and passes a
 timeframe only if it is 3% better than the nearest-neighbour forecast in each of the last 3 months on 300+ crosses.
-Nothing in the bot uses it yet; building it in (off by default) is phase 3, only for a timeframe that passes.
+For a timeframe that passes, the weekly job uploads the network (`PUT /api/forecast/neural`) and, only while the
+Neural network switch in the panel is on (off by default), `forecastFor()` applies its correction with
+`correctForecast()` (`neuralFor()` picks the stored network). Other timeframes keep the plain forecast.
 
 **Why this approach and not another**
 
@@ -376,13 +378,14 @@ flowchart TD
   fcs --> daily["dailyCsv<br/>09:00 report + CSV"] --> tg
   subgraph gha["GitHub Actions, weekly (free)"]
     tune["forecast-tune.ts<br/>tuneTimeframe"]
-    nn["nn-experiment.ts<br/>runExperiment, report only"]
+    nn["nn-experiment.ts<br/>runExperiment, upload if it passes"]
   end
   events -- "GET /api/forecast/export" --> tune
   events -- "GET /api/forecast/export" --> nn
   tune -- "PUT /api/forecast/tuning<br/>only if 2% better" --> meta
   meta -- "modelFor()" --> knn
-  nn -. "phase 3, only if it passes" .-> knn
+  nn -- "PUT /api/forecast/neural<br/>only if it passes" --> nnstore["meta: stored network"]
+  nnstore -. "correctForecast, only with Neural network on" .-> knn
 ```
 
 ### Diagram 2: from a candle close to the forecast reply (every call)
@@ -510,7 +513,8 @@ flowchart TD
   tm --> tn["initNet, seeded, forward, backward,<br/>exampleGradient, lossAndGrad, meanLoss"]
   rx --> pn["predictNn"]
   rx --> sco["scores, verdicts"]
-  sco --> sum2["job summary (report only)"]
+  sco --> sum2["job summary"]
+  sco -- "passes, with --apply" --> upn["PUT /api/forecast/neural then neuralFor, correctForecast"]
 ```
 
 ### Diagram 6: control panel, settings and the daily file
@@ -544,10 +548,10 @@ flowchart LR
 | `core/forecast/evaluate.ts` | `pinball`, `rangeLoss`, `emptySums`, `spearman`, `testStart`, `evaluateSlice`, `summarise`, `walkForward`, `confidenceOf` |
 | `core/forecast/history.ts` | `fetchHistory` (scripts) |
 | `core/forecast/db.ts` | `ForecastDb`: candles (`putCandles`, `candles`, `lastCandles`, `oldestStart`, `trimBefore`), series (`series`, `allSeries`, `saveSeries`), runs (`insertEvent`, `setLabels`, `updateWindowLabels`, `doneEvents`, `pooledEvents`, `previousEvent`, `readyEvents`, `retryLater`, `openSeries`, `stopOpenEvents`, `reviveStopped`), forecasts (`insertForecast`, `forecastOf`, `score`, `scored`), panel and export (`eventCounts`, `modelCounts`, `recentEvents`, `recentForecasts`, `recentInside`, `lastForecastAt`, `exportDone`, `tuning`, `setTuning`, `pruneUnwatched`) |
-| `core/forecast/service.ts` | `chopInfo`; `ForecastService`: `recordClose`, `forecastJob`, `makeForecasts`, `realtimeForecast`, `step`, `prune`, `dropQueued`, `setEnabled`, `modelFor`, `exportPage`, `applyTuning`, `resetTuning`, `tuningStatus`, `status`, `detail`, `dailyCsv` (inside: `storeClose`, `insertLiveEvent`, `featuresAt`, `prevRunMfe`, `btcRet20`, `forecastFor`, `warm`, `cached`, `confidence`, `modelWork`, `backfillPage`, `topUp`, `replaySlice`, `labelPass`, `measure`, `scoreIfForecast`, `evalSlice`, `tuning`) |
+| `core/forecast/service.ts` | `chopInfo`; `ForecastService`: `recordClose`, `forecastJob`, `makeForecasts`, `realtimeForecast`, `step`, `prune`, `dropQueued`, `setEnabled`, `modelFor`, `exportPage`, `applyTuning`, `resetTuning`, `tuningStatus`, `neuralFor`, `applyNeural`, `resetNeural`, `neuralStatus`, `status`, `detail`, `dailyCsv` (inside: `storeClose`, `insertLiveEvent`, `featuresAt`, `prevRunMfe`, `btcRet20`, `forecastFor`, `warm`, `cached`, `confidence`, `modelWork`, `backfillPage`, `topUp`, `replaySlice`, `labelPass`, `measure`, `scoreIfForecast`, `evalSlice`, `tuning`) |
 | `core/forecast/render.ts` | `renderForecast`, `chopLine`, `boxWords`, `fmtSpan`, `csvField`, `csvRow` |
 | `core/forecast/tune.ts` | `tuneTimeframe` (inside: `buildCases`, `predict`, `score`, `neighbours`, `featureToggles`, `bestBandScale`) |
-| `core/forecast/nn.ts` | `seeded`, `rawInputs`, `fitInputScaler`, `scaleInputs`, `initNet`, `forward`, `lossAndGrad`, `predictNn`, `exampleGradient`, `meanLoss`, `trainNet`, `trainModel` (inside: `backward`) |
+| `core/forecast/nn.ts` | `seeded`, `rawInputs`, `fitInputScaler`, `scaleInputs`, `initNet`, `forward`, `lossAndGrad`, `predictNn`, `exampleGradient`, `meanLoss`, `trainNet`, `trainModel`, `checkNnModel`, `roundModel`, `correctForecast` (inside: `backward`) |
 | `core/forecast/experiment.ts` | `runExperiment` (inside: `knnRows`, `scores`, `verdicts`) |
 | `core/app/engine.ts` | `processSeries` (alert + `recordClose`), `forecastWake`, `makeForecasts`, `forecastStep`, `enqueueForecastNote`, `forecastPaused`, `forecastPanel`, `forecastModel`, `forecastExport`, `applyForecastTuning`, `resetForecastTuning`, `dailyReportIfDue` |
 | `scripts/` | `forecast-tune.ts`, `nn-experiment.ts`, `forecast-data.ts` (`download`, `toEvents`), `forecast-measure.ts`, `chop-study.ts` |
