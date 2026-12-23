@@ -111,5 +111,6 @@ const md = markdown(result);
 const out = arg('out');
 if (out) writeFileSync(out, JSON.stringify({ margin: data.margin, ...result, uploaded }, null, 2));
 const summary = arg('summary');
+// Also in the log, so the result can be read where the job summary is not shown (e.g. through the API).
 if (summary) appendFileSync(summary, md);
-else console.log(`\n${md}`);
+console.log(`\n${md}`);
