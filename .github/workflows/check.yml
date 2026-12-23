@@ -1,0 +1,29 @@
+# Runs the same gate as the Cloudflare deploy (`npm run check`: secret scan, both type checks, every test) on each
+# pull request and each push to main, so a broken or leaking change shows up on GitHub before anyone merges it.
+# Free on GitHub-hosted runners for this public repository. It uses no secrets.
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+      - run: npm ci
+      - run: npm run check
