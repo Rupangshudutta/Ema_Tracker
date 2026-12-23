@@ -2,7 +2,8 @@
 // settings (Forecast, Hide choppy alerts, realtime forecasts, the fixed windows) and every model: how far its history
 // download, replay and test have got, how many runs it has learned from, its confidence, and an on/off switch.
 // Tapping a model opens its detail view: the real data behind the card (history, replay, what it learned, its test,
-// live forecasts and their outcomes, the newest runs).
+// live forecasts and their outcomes, the newest runs). The Tuned settings section shows what the weekly tuner (GitHub
+// Actions, scripts/forecast-tune.ts) set per timeframe, with a button to go back to the default setting.
 // Same security as the coin picker: the server checks the Telegram signature and the admin list on every call.
 // All data is put on the page with textContent, never as HTML.
 import { TIMEFRAMES, TIMEFRAME_MS } from '../config/settings.ts';
@@ -97,6 +98,11 @@ export const FORECAST_APP_HTML = `<!doctype html>
     <div class="hint">How many candles after a confirmed cross the "next … " part of the forecast looks at. Changing it replays the history with the new window in the background.</div>
     <div id="windows" class="windows"></div>
     <button id="saveWindows" class="save" type="button">Save windows</button>
+  </div>
+  <h2>Tuned settings</h2>
+  <div class="card">
+    <div class="hint">The weekly tuner tries other model settings on finished runs and uploads one only if it beats the setting in use by 2% or more on runs it never tuned on. A new setting starts each model's test again.</div>
+    <div id="tuning" class="list"></div>
   </div>
   <h2>Models</h2>
   <div id="models" aria-live="polite"></div>
@@ -440,7 +446,8 @@ export const FORECAST_APP_JS = String.raw`(function () {
         ['Tested runs', String(res.tested)],
         ['Actual in range', pct(res.coverage)],
         ['vs plain average', (res.improvement >= 0 ? '+' : '') + Math.round(res.improvement * 100) + '%'],
-        ['+1% call error', res.brier1.toFixed(3) + ' (plain ' + res.baselineBrier1.toFixed(3) + ')']
+        ['+1% call error', res.brier1.toFixed(3) + ' (plain ' + res.baselineBrier1.toFixed(3) + ')'],
+        ['Ranking', typeof res.rank === 'number' && isFinite(res.rank) ? res.rank.toFixed(2) + ' (0 = says nothing, 1 = perfect order)' : '–']
       ] : [['Result', x.tests ? 'testing ' + x.tests + ' runs' : 'not tested yet']]));
       tests.appendChild(box);
     });
@@ -507,7 +514,38 @@ export const FORECAST_APP_JS = String.raw`(function () {
       u.textContent = '';
     }
     renderSettings();
+    renderTuning();
     renderModels();
+  }
+
+  function renderTuning() {
+    var box = document.getElementById('tuning');
+    box.textContent = '';
+    var list = state.data.tuning || [];
+    var any = false;
+    list.forEach(function (t) {
+      if (!t.tuned) return;
+      any = true;
+      var it = el('div', 'item');
+      var left = el('div', 'grow');
+      left.appendChild(el('div', 'title', t.timeframe + (t.active ? '' : ' · not in use (made at another margin)')));
+      var m = t.metrics;
+      left.appendChild(el('div', 'sub', 'tuned ' + when(t.tunedAt) + ' · ' + (m.gain >= 0 ? '+' : '') + (m.gain * 100).toFixed(1) + '% vs the setting before · in range ' + pct(m.coverage) + ' · ' + m.tested + ' runs tested'));
+      var c = t.config;
+      left.appendChild(el('div', 'sub', c.features.length + ' features: ' + c.features.join(', ') + ' · neighbours ' + c.kMin + '-' + c.kMax + ' · half-life ' + c.halfLifeDays + ' d · plain share ' + Math.round(c.uniformShare * 100) + '% · band ×' + c.bandScale));
+      var b = el('button', 'switch', 'Default');
+      b.type = 'button';
+      b.setAttribute('aria-label', 'Use the default setting on ' + t.timeframe);
+      b.addEventListener('click', function () {
+        send({ action: 'tuning-reset', timeframe: t.timeframe }, t.timeframe + ' back to the default setting');
+      });
+      var row = el('div', 'row');
+      row.appendChild(left);
+      row.appendChild(b);
+      it.appendChild(row);
+      box.appendChild(it);
+    });
+    if (!any) box.appendChild(el('div', 'sub', 'Every timeframe uses the default setting. The tuner runs weekly once FORECAST_API_KEY is set (see README).'));
   }
 
   document.getElementById('saveWindows').addEventListener('click', function () {

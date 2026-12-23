@@ -13,6 +13,7 @@ Keys and private links. Never in git, never in a file the bot publishes. Stored 
 | `TELEGRAM_ADMIN_USER_IDS` | Telegram users allowed to change settings and pick coins | your user ID | Comma-separated numeric IDs | Cloudflare secrets / Docker .env | You |
 | `TELEGRAM_WEBHOOK_SECRET` | Proves an incoming request really came from Telegram | generated once | 1 to 256 letters, digits, _ or - | Cloudflare secrets | Set up once |
 | `HEALTHCHECK_PING_URL` | The Healthchecks.io link the bot calls after every healthy run | none | Your check's ping URL | Cloudflare secrets / Docker .env | You |
+| `FORECAST_API_KEY` | Lets the weekly forecast tuner (GitHub Actions) download finished crosses and upload tuned settings | none: the tuner endpoints answer 404 | 32 to 256 letters, digits, _ or - (`openssl rand -hex 32`) | Cloudflare secrets and the GitHub repository secret of the same name | You |
 
 ## Runtime
 

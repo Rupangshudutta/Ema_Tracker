@@ -4,11 +4,11 @@
 //   - every minute, in the calls left over, it loads history, replays old crosses, measures finished runs, scores
 //     forecasts and tests each model (step)
 // Everything is stored in the fc_* tables, so a restart carries on where it stopped.
-import { TIMEFRAME_MS, type Timeframe, type UserSettings } from '../config/settings.ts';
+import { isTimeframe, TIMEFRAME_MS, TIMEFRAMES, type Timeframe, type UserSettings } from '../config/settings.ts';
 import type { Candle } from '../domain/candles.ts';
 import type { Direction, EmaPair } from '../domain/signal.ts';
 import type { DeltaClient } from '../exchange/delta.ts';
-import { DEFAULT_MODEL, FEATURE_WARMUP_BARS, FORECAST_RULES, type Features } from './config.ts';
+import { checkModelConfig, DEFAULT_MODEL, FEATURE_WARMUP_BARS, FORECAST_RULES, modelConfigKey, type Features, type ModelConfig } from './config.ts';
 import { buildEvents } from './dataset.ts';
 import { eventId, ForecastDb, readyAfterBars, type SeriesRow, type StoredEvent, type StoredLabels } from './db.ts';
 import { confidenceOf, emptySums, evaluateSlice, rangeLoss, summarise, testStart, type Confidence, type WalkForwardResult, type WalkForwardSums } from './evaluate.ts';
@@ -43,6 +43,30 @@ const PRUNE_AFTER_MS = 180 * DAY_MS;
 const FORECAST_WITHIN_MS = 30 * 60_000;
 
 export const modelKey = (symbol: string, tf: Timeframe): string => `${symbol}|${tf}`;
+
+/** A model setting found by the weekly tuner for one timeframe (scripts/forecast-tune.ts), with what it scored. */
+export interface TunedModel {
+  config: ModelConfig;
+  /** When the tuner ran, and the margin its crosses were replayed at (another margin means other crosses). */
+  tunedAt: number;
+  margin: number;
+  metrics: { events: number; tested: number; gain: number; coverage: number; rank: number | null; loss: number; currentLoss: number };
+}
+
+/** One timeframe's setting as the control panel shows it. */
+export interface TuningStatus {
+  timeframe: Timeframe;
+  tuned: boolean;
+  /** False when the tuned setting was made at another margin (the default is used until the next tuning). */
+  active: boolean;
+  tunedAt: number | null;
+  metrics: TunedModel['metrics'] | null;
+  config: ModelConfig;
+}
+
+/** Most crosses one download page may hold. */
+export const EXPORT_MAX = 1000;
+const DEFAULT_KEY = modelConfigKey(DEFAULT_MODEL);
 export const windowBarsFor = (s: UserSettings, tf: Timeframe): number => s.forecast.windowBars[tf] ?? FORECAST_RULES[tf].windowBars;
 
 export interface CloseCross {
@@ -74,6 +98,8 @@ interface SideEval {
 interface EvalState {
   startedAt: number;
   margin: number;
+  /** Key of the model setting the test runs with (absent in older state = the default setting). */
+  cfg?: string;
   up: SideEval | null;
   down: SideEval | null;
   /** The last finished test of each side (kept while a new one runs). */
@@ -172,6 +198,24 @@ const safeJson = <T>(text: string | null): T | null => {
   }
 };
 
+/** A stored or uploaded tuned setting, checked; null when any part is wrong. */
+function parseTuned(v: unknown): TunedModel | null {
+  if (typeof v !== 'object' || v === null) return null;
+  const r = v as Record<string, unknown>;
+  const c = checkModelConfig(r.config);
+  const m = r.metrics as Record<string, unknown> | null | undefined;
+  const num = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+  if (!c.ok || !num(r.tunedAt) || !num(r.margin) || typeof m !== 'object' || m === null) return null;
+  if (![m.events, m.tested, m.gain, m.coverage, m.loss, m.currentLoss].every(num)) return null;
+  const rank = num(m.rank) ? m.rank : null;
+  return {
+    config: c.value,
+    tunedAt: r.tunedAt,
+    margin: r.margin,
+    metrics: { events: m.events as number, tested: m.tested as number, gain: m.gain as number, coverage: m.coverage as number, rank, loss: m.loss as number, currentLoss: m.currentLoss as number }
+  };
+}
+
 const quantile = (sorted: readonly number[], q: number): number => {
   const pos = (sorted.length - 1) * q;
   const lo = Math.floor(pos);
@@ -214,6 +258,8 @@ export class ForecastService {
   private openSeriesAt = 0;
   /** Last top-up of each series that gets no live candles (at most one per candle). */
   private toppedAt = new Map<string, number>();
+  /** Tuned settings by timeframe, read once from storage and replaced when the tuner uploads. */
+  private tunedCache: Partial<Record<Timeframe, TunedModel>> | null = null;
 
   constructor(db: ForecastDb, pair: EmaPair, print: (line: string) => void = () => {}) {
     this.db = db;
@@ -390,7 +436,7 @@ export class ForecastService {
   private forecastFor(symbol: string, tf: Timeframe, direction: Direction, x: Features, margin: number, now: number, s: UserSettings): { forecast: Forecast; confidence: Confidence; windowBars: number } | null {
     const own = this.cached(`own|${symbol}|${tf}|${direction}|${margin}`, now, () => this.db.doneEvents(symbol, tf, direction, margin, OWN_LIMIT));
     const pooled = this.cached(`pool|${symbol}|${tf}|${direction}|${margin}`, now, () => this.db.pooledEvents(tf, direction, margin, symbol, POOL_LIMIT));
-    const f = forecast(own, pooled, x, now, DEFAULT_MODEL);
+    const f = forecast(own, pooled, x, now, this.modelFor(tf, margin));
     if (!f) return null;
     return { forecast: f, confidence: this.confidence(symbol, tf, direction), windowBars: windowBarsFor(s, tf) };
   }
@@ -711,11 +757,15 @@ export class ForecastService {
 
   /** Tests a few more events of one model (walk-forward); returns how many were tested. */
   private evalSlice(row: SeriesRow, margin: number, now: number): number {
+    const cfg = this.modelFor(row.timeframe, margin);
+    const cfgKey = modelConfigKey(cfg);
     let ev = parseEval(row.evalJson);
     if (ev && Math.abs(ev.margin - margin) > 1e-9) ev = null;
     const finished = ev && ev.up?.result && ev.down?.result;
-    if (!ev || (finished && now - ev.startedAt >= EVAL_EVERY_MS)) {
-      ev = { startedAt: now, margin, up: null, down: null, last: ev?.last ?? { up: null, down: null } };
+    // A new tuned setting starts a new test (the last results stay on show until it finishes).
+    const otherSetting = ev && (ev.cfg ?? DEFAULT_KEY) !== cfgKey;
+    if (!ev || otherSetting || (finished && now - ev.startedAt >= EVAL_EVERY_MS)) {
+      ev = { startedAt: now, margin, cfg: cfgKey, up: null, down: null, last: ev?.last ?? { up: null, down: null } };
     } else if (finished) {
       return 0;
     }
@@ -738,7 +788,7 @@ export class ForecastService {
       const pool = this.cached(`${key}|pool`, ev.startedAt, () => this.db.pooledEvents(row.timeframe, d, margin, row.symbol, POOL_LIMIT));
       const st: SideEval = side ?? { next: Math.max(testStart(mine.length), mine.length - EVAL_MAX_TESTS), total: mine.length, sums: emptySums(), result: null };
       const to = Math.min(st.next + EVAL_SLICE, mine.length);
-      st.sums = evaluateSlice(mine, pool, st.next, to, st.sums, DEFAULT_MODEL);
+      st.sums = evaluateSlice(mine, pool, st.next, to, st.sums, cfg);
       tested += to - st.next;
       st.next = to;
       if (st.next >= mine.length) {
@@ -753,6 +803,91 @@ export class ForecastService {
     row.evalJson = JSON.stringify(ev);
     this.db.saveSeries(row, now);
     return Math.max(tested, 1);
+  }
+
+  // ================================================================ tuned settings (the weekly tuner)
+
+  private tuning(): Partial<Record<Timeframe, TunedModel>> {
+    if (this.tunedCache) return this.tunedCache;
+    const raw = safeJson<Record<string, unknown>>(this.db.tuning());
+    const out: Partial<Record<Timeframe, TunedModel>> = {};
+    // Stored settings are checked again: a bad row falls back to the default instead of breaking forecasts.
+    for (const [tf, v] of Object.entries(raw ?? {})) {
+      const t = parseTuned(v);
+      if (isTimeframe(tf) && t) out[tf] = t;
+    }
+    this.tunedCache = out;
+    return out;
+  }
+
+  /** The model setting forecasts and tests use on a timeframe: the tuned one when it was made at this margin. */
+  modelFor(tf: Timeframe, margin: number): ModelConfig {
+    const t = this.tuning()[tf];
+    return t && Math.abs(t.margin - margin) < 1e-9 ? t.config : DEFAULT_MODEL;
+  }
+
+  /** One page of finished crosses for the tuner, at this margin, after `afterId` (ids sort by coin, then timeframe). */
+  exportPage(afterId: string, margin: number, limit: number): { margin: number; tuning: Partial<Record<Timeframe, TunedModel>>; events: unknown[]; next: string | null } {
+    const n = Math.max(1, Math.min(EXPORT_MAX, Math.floor(limit)));
+    const rows = this.db.exportDone(afterId, margin, n);
+    const events = rows.map(r => ({ id: r.id, symbol: r.symbol, timeframe: r.timeframe, direction: r.direction, candleStart: r.candleStart, features: safeJson<unknown[]>(r.features), labels: safeJson<unknown>(r.labels) }));
+    return { margin, tuning: this.tuning(), events, next: rows.length === n ? rows[rows.length - 1]!.id : null };
+  }
+
+  /**
+   * Stores tuned settings from the tuner (`models`: timeframe -> { config, metrics }), replacing those timeframes
+   * only. Everything is checked; nothing is stored when any part is wrong.
+   */
+  applyTuning(raw: unknown, margin: number, now: number): { ok: true; applied: Timeframe[] } | { ok: false; status: number; errors: string[] } {
+    const errors: string[] = [];
+    const body = typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+    if (!body) return { ok: false, status: 400, errors: ['body must be a JSON object'] };
+    if (typeof body.margin !== 'number' || Math.abs(body.margin - margin) > 1e-9) {
+      return { ok: false, status: 409, errors: [`tuned at margin ${String(body.margin)}, but the bot now uses ${margin}: run the tuner again`] };
+    }
+    const tunedAt = body.tunedAt;
+    if (typeof tunedAt !== 'number' || !Number.isFinite(tunedAt) || tunedAt > now + 3_600_000 || tunedAt < now - 7 * DAY_MS) errors.push('tunedAt must be epoch ms within the last 7 days');
+    const models = body.models;
+    if (typeof models !== 'object' || models === null || Array.isArray(models) || !Object.keys(models).length) return { ok: false, status: 400, errors: [...errors, 'models must be an object with at least one timeframe'] };
+    const next = { ...this.tuning() };
+    const applied: Timeframe[] = [];
+    for (const [tf, v] of Object.entries(models)) {
+      if (!isTimeframe(tf)) {
+        errors.push(`${tf}: not a timeframe`);
+        continue;
+      }
+      const t = parseTuned({ ...(v as object), tunedAt, margin });
+      if (!t) {
+        const c = checkModelConfig((v as { config?: unknown } | null)?.config);
+        errors.push(`${tf}: ${c.ok ? 'metrics must be numbers (events, tested, gain, coverage, loss, currentLoss)' : `config ${c.errors.join('; ')}`}`);
+        continue;
+      }
+      next[tf] = t;
+      applied.push(tf);
+    }
+    if (errors.length) return { ok: false, status: 422, errors };
+    this.db.setTuning(JSON.stringify(next));
+    this.tunedCache = next;
+    this.print(`forecast tuning stored for ${applied.join(', ')}`);
+    return { ok: true, applied };
+  }
+
+  /** Back to the default setting on one timeframe, or on all of them. */
+  resetTuning(tf: Timeframe | null): void {
+    const next = { ...this.tuning() };
+    if (tf) delete next[tf];
+    const empty = tf === null || !Object.keys(next).length;
+    this.db.setTuning(empty ? null : JSON.stringify(next));
+    this.tunedCache = empty ? {} : next;
+  }
+
+  /** Every timeframe's setting for the control panel. */
+  tuningStatus(margin: number): TuningStatus[] {
+    const t = this.tuning();
+    return TIMEFRAMES.map(tf => {
+      const m = t[tf];
+      return { timeframe: tf, tuned: !!m, active: !!m && Math.abs(m.margin - margin) < 1e-9, tunedAt: m?.tunedAt ?? null, metrics: m?.metrics ?? null, config: this.modelFor(tf, margin) };
+    });
   }
 
   // ================================================================ control panel and the daily file

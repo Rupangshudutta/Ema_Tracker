@@ -33,6 +33,11 @@ export interface WalkForwardResult {
   /** Brier score of the +1% chance (lower is better) and of the baseline's frequency. */
   brier1: number;
   baselineBrier1: number;
+  /**
+   * Ranking: Spearman correlation of the forecast median max run with the actual max run (-1 to 1; 0 = the forecast
+   * says nothing about which crosses run further). NaN below 10 tested events. Older stored results lack it.
+   */
+  rank?: number;
   confidence: Confidence;
 }
 
@@ -46,9 +51,47 @@ export interface WalkForwardSums {
   inside: number;
   brier: number;
   baselineBrier: number;
+  /** [forecast median max run, actual max run] of each tested event, for the ranking score (absent in older state). */
+  pairs?: [number, number][];
 }
 
-export const emptySums = (): WalkForwardSums => ({ tested: 0, modelLoss: 0, baselineLoss: 0, inside: 0, brier: 0, baselineBrier: 0 });
+export const emptySums = (): WalkForwardSums => ({ tested: 0, modelLoss: 0, baselineLoss: 0, inside: 0, brier: 0, baselineBrier: 0, pairs: [] });
+
+/** Average ranks (ties share their mean rank), 1-based. */
+function ranks(values: readonly number[]): number[] {
+  const idx = values.map((_, i) => i).sort((a, b) => values[a]! - values[b]!);
+  const out = new Array<number>(values.length);
+  for (let i = 0; i < idx.length; ) {
+    let j = i;
+    while (j + 1 < idx.length && values[idx[j + 1]!] === values[idx[i]!]) j++;
+    for (let m = i; m <= j; m++) out[idx[m]!] = (i + j) / 2 + 1;
+    i = j + 1;
+  }
+  return out;
+}
+
+/** Spearman rank correlation of [predicted, actual] pairs; NaN below 10 pairs or when either side is constant. */
+export function spearman(pairs: readonly (readonly [number, number])[]): number {
+  const ok = pairs.filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b));
+  if (ok.length < 10) return Number.NaN;
+  const ra = ranks(ok.map(p => p[0]));
+  const rb = ranks(ok.map(p => p[1]));
+  const mean = (ok.length + 1) / 2;
+  let num = 0;
+  let da = 0;
+  let db = 0;
+  for (let i = 0; i < ok.length; i++) {
+    const x = ra[i]! - mean;
+    const y = rb[i]! - mean;
+    num += x * y;
+    da += x * x;
+    db += y * y;
+  }
+  return da > 0 && db > 0 ? num / Math.sqrt(da * db) : Number.NaN;
+}
+
+/** Rounds to 4 significant digits (pairs are stored in the test state, so they are kept short). */
+const short = (v: number): number => (Number.isFinite(v) ? Number(v.toPrecision(4)) : v);
 
 /** Index of the first test event: the last `testShare` of the coin's completed events are tested. */
 export const testStart = (events: number, testShare = 0.25): number => Math.floor(events * (1 - testShare));
@@ -58,7 +101,7 @@ export const testStart = (events: number, testShare = 0.25): number => Math.floo
  * events whose labels were complete before its candle, as a live forecast would be.
  */
 export function evaluateSlice(mine: readonly LabeledEvent[], pool: readonly LabeledEvent[], from: number, to: number, sums: WalkForwardSums, cfg: ModelConfig = DEFAULT_MODEL): WalkForwardSums {
-  const out = { ...sums };
+  const out = { ...sums, pairs: [...(sums.pairs ?? [])] };
   for (let t = from; t < Math.min(to, mine.length); t++) {
     const e = mine[t]!;
     const known = (h: LabeledEvent): boolean => h.labels.completeAtStart < e.candleStart;
@@ -74,6 +117,7 @@ export function evaluateSlice(mine: readonly LabeledEvent[], pool: readonly Labe
     out.inside += actual >= f.maxRun.p25 && actual <= f.maxRun.p75 ? 1 : 0;
     out.brier += (f.reach1 - hit) ** 2;
     out.baselineBrier += (baseRate - hit) ** 2;
+    out.pairs.push([short(f.maxRun.p50), short(actual)]);
     out.tested++;
   }
   return out;
@@ -91,6 +135,7 @@ export function summarise(direction: Direction, events: number, s: WalkForwardSu
     coverage: div(s.inside),
     brier1: div(s.brier),
     baselineBrier1: div(s.baselineBrier),
+    rank: spearman(s.pairs ?? []),
     confidence: 'low'
   };
   res.confidence = confidenceOf(res);

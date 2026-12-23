@@ -26,7 +26,7 @@ import { deliver } from './outbox.ts';
 import { applyUniverse, editCoin, qualifies } from './watchlist.ts';
 import { ForecastDb } from '../forecast/db.ts';
 import type { ChopInfo } from '../forecast/render.ts';
-import { chopInfo, ForecastService, modelKey, type ModelDetail, type ModelStatus } from '../forecast/service.ts';
+import { chopInfo, ForecastService, modelKey, type ModelDetail, type ModelStatus, type TuningStatus } from '../forecast/service.ts';
 import type { SqlUsage } from '../store/sql.ts';
 
 export type RuntimeName = 'Cloudflare' | 'Docker';
@@ -1302,13 +1302,14 @@ export class Engine {
   }
 
   /** For the Forecast models control panel. */
-  forecastPanel(): { settings: UserSettings['forecast']; models: ModelStatus[]; now: number; usage: SqlUsage | null; paused: boolean; limits: { written: number; read: number } } {
+  forecastPanel(): { settings: UserSettings['forecast']; models: ModelStatus[]; tuning: TuningStatus[]; now: number; usage: SqlUsage | null; paused: boolean; limits: { written: number; read: number } } {
     const s = this.store.settings();
     const now = this.now();
     const paused = this.forecastPaused(now);
     return {
       settings: s.forecast,
       models: this.forecast.status(this.watchedTimeframes(), s, now, !paused),
+      tuning: this.forecast.tuningStatus(s.signal.marginPct),
       now,
       usage: this.store.sql.usage?.(now) ?? null,
       paused,
@@ -1350,6 +1351,24 @@ export class Engine {
     if (!u || now - this.usageSavedAt < USAGE_SAVE_EVERY_MS) return;
     this.usageSavedAt = now;
     this.store.setMeta('sql_usage', JSON.stringify(u));
+  }
+
+  /** One page of finished crosses for the weekly tuner (at the current margin). */
+  forecastExport(afterId: string, limit: number): ReturnType<ForecastService['exportPage']> {
+    return this.forecast.exportPage(afterId, this.store.settings().signal.marginPct, limit);
+  }
+
+  /** Tuned model settings uploaded by the weekly tuner; each changed timeframe's models are tested again. */
+  applyForecastTuning(body: unknown): ReturnType<ForecastService['applyTuning']> {
+    const r = this.forecast.applyTuning(body, this.store.settings().signal.marginPct, this.now());
+    if (!r.ok) this.print(`forecast tuning refused (${r.status}): ${r.errors.join('; ')}`);
+    return r;
+  }
+
+  /** Control panel: one timeframe (or all) back to the default model setting. */
+  resetForecastTuning(tf: Timeframe | null, actor: string): void {
+    this.forecast.resetTuning(tf);
+    this.print(`forecast tuning reset for ${tf ?? 'all timeframes'} by ${actor}`);
   }
 
   /** One model's detail view in the control panel; null when there is no such model. */

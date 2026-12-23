@@ -6,7 +6,9 @@
 //   POST /api/coins              tick timeframes for a coin
 //   GET  /forecast-app(.js)      the Forecast models control panel (mini app)
 //   GET  /api/forecast           control panel data (same Telegram sign-in as /api/coins); ?symbol=&timeframe= one model's detail
-//   POST /api/forecast           forecast settings, fixed windows, one model on or off
+//   POST /api/forecast           forecast settings, fixed windows, one model on or off, tuned settings back to default
+//   GET  /api/forecast/export    finished crosses for the weekly tuner, one page per call (key FORECAST_API_KEY)
+//   PUT  /api/forecast/tuning    tuned model settings from the weekly tuner (key FORECAST_API_KEY)
 //   GET  /open/delta/<SYMBOL>    302 to Delta's app link (links in alerts sent while the old open-in-app page existed)
 //   POST /api/sync/heartbeat     Docker spare checks in (Cloudflare only; key derived from the bot token)
 //   GET  /api/sync/state         settings and watchlist for the Docker spare
@@ -52,6 +54,7 @@ export async function handleHttp(request: Request, engine: Engine): Promise<Resp
     if (path === '/forecast-app' && method === 'GET') return new Response(FORECAST_APP_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': FORECAST_APP_CSP, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' } });
     if (path === '/forecast-app.js' && method === 'GET') return new Response(FORECAST_APP_JS, { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' } });
     if (path === '/api/forecast' && (method === 'GET' || method === 'POST')) return await forecastApi(request, engine);
+    if ((path === '/api/forecast/export' && method === 'GET') || (path === '/api/forecast/tuning' && method === 'PUT')) return await tunerApi(request, engine, path);
     if (path.startsWith('/open/delta/') && method === 'GET') {
       // Alerts sent while the open-in-app page existed (commit d14347d) link here; send them on to Delta's app link.
       const symbol = path.slice('/open/delta/'.length);
@@ -166,6 +169,11 @@ async function forecastApi(request: Request, engine: Engine): Promise<Response> 
     const r = engine.setForecastModel(body.symbol.toUpperCase(), body.timeframe, body.on, actor);
     return r.ok ? view() : json({ error: r.errors.join('; ') }, 422);
   }
+  if (body?.action === 'tuning-reset') {
+    if (body.timeframe !== undefined && (typeof body.timeframe !== 'string' || !isTimeframe(body.timeframe))) return json({ error: 'Bad request' }, 400);
+    engine.resetForecastTuning(body.timeframe ?? null, actor);
+    return view();
+  }
   if (body?.action === 'settings') {
     const patch: Partial<UserSettings['forecast']> = {};
     for (const k of ['enabled', 'hideChoppy', 'realtime'] as const) {
@@ -182,6 +190,27 @@ async function forecastApi(request: Request, engine: Engine): Promise<Response> 
     return r.ok ? view() : json({ error: r.errors.join('; ') }, 422);
   }
   return json({ error: 'Bad request' }, 400);
+}
+
+/**
+ * The weekly forecast tuner's endpoints (scripts/forecast-tune.ts). They answer 404 unless FORECAST_API_KEY is set,
+ * and need that key as a bearer token. The download reads storage, so it waits while forecast work is paused for the
+ * day's free-plan limits.
+ */
+async function tunerApi(request: Request, engine: Engine, path: string): Promise<Response> {
+  const key = engine.env?.forecastApiKey ?? null;
+  if (!key) return json({ error: 'The tuner endpoints are off: FORECAST_API_KEY is not set on the Worker (32 to 256 letters, digits, _ or -).' }, 404);
+  if (!safeEqual(request.headers.get('authorization') ?? '', `Bearer ${key}`)) return json({ error: 'forbidden' }, 403);
+  if (path === '/api/forecast/export') {
+    if (engine.forecastPaused(engine.now())) return json({ error: 'Forecast work is paused until 00:00 UTC (free-plan daily limits): try again later.' }, 429);
+    const q = new URL(request.url).searchParams;
+    const after = q.get('after') ?? '';
+    const limit = Number(q.get('limit') ?? 500);
+    if (after.length > 200 || !Number.isFinite(limit)) return json({ error: 'Bad request' }, 400);
+    return json(engine.forecastExport(after, limit));
+  }
+  const r = engine.applyForecastTuning(await readJson(request));
+  return r.ok ? json(r) : json({ error: r.errors.join('; ') }, r.status);
 }
 
 async function sync(request: Request, engine: Engine, path: string, method: string): Promise<Response> {
