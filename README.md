@@ -71,7 +71,7 @@ with all coins as a fallback while a coin has fewer than 30 past crosses). Each 
 - how far the move is likely to run before the opposite cross (low, likely and high)
 - the likely best move and close within a fixed window of candles
 - how long the move is likely to last, and when it usually peaks
-- the chance of reaching ±1% and ±2%, and the market state (trending or choppy)
+- the chance of reaching ±1% and ±2%, and whether the market is sideways (inside a big higher-timeframe candle)
 - a confidence (High, Medium, Low) from the model's own walk-forward test
 
 **Off by default.** Nothing below happens until you turn on Settings > Forecast.
@@ -79,7 +79,7 @@ with all coins as a fallback while a coin has fewer than 30 past crosses). Each 
 | What | Where | What it does |
 | --- | --- | --- |
 | Forecast | Settings button, or the panel | On: history downloads in the background (12 months for 15m and up, 90 days for 1m to 5m), each watched coin and timeframe gets a model, and each CONFIRMED alert gets its forecast as a reply. Off: all forecast work stops |
-| Hide choppy alerts | Settings button, or the panel | On: CONFIRMED and REALTIME alerts in a choppy market are not sent (still stored, learned from and counted). A realtime alert that was sent always gets its result. Off: they carry a ⚠️ Market: choppy line |
+| Hide choppy alerts | Settings button, or the panel | On: CONFIRMED and REALTIME alerts in a choppy market are not sent (still stored, learned from and counted). A realtime alert that was sent always gets its result. Off: they carry a ⚠️ Market: sideways line (see [Sideways (choppy) market label](#sideways-choppy-market-label)) |
 | Auto add | Settings button | Off: only coins you add join the watchlist |
 | Realtime forecasts | Panel | Also reply to REALTIME alerts (rougher; not scored). Off by default |
 | Fixed window | Panel | Candles per timeframe for the window part of the forecast (1 to 300). A change replays the history with the new window |
@@ -148,10 +148,401 @@ does not use the network. Building it into the bot (phase 3, a Forecast models p
 only makes sense for a timeframe that passes. By hand: `FORECAST_API_KEY=... node scripts/nn-experiment.ts`, or
 `--input=crosses.json` for a download saved by the tuner.
 
-Code in `core/forecast`; requirements in issue #4; every setting in [docs/SETTINGS_REFERENCE.md](docs/SETTINGS_REFERENCE.md).
+How it all fits together, with diagrams: [Prediction system: architecture](#prediction-system-architecture). Code in `core/forecast`; requirements in issue #4; every setting in [docs/SETTINGS_REFERENCE.md](docs/SETTINGS_REFERENCE.md).
 
 **Before a rollback to older code**: turn Forecast off and Auto add on first. Older code does not know those settings
 and would fall back to all-default settings until they are back at their defaults. Its tables are simply ignored.
+
+## Prediction system: architecture
+
+This section describes the whole prediction system as built (December 2026): what it predicts, where each part runs,
+every function on the prediction path, how it learns from its own results, and why it is built this way.
+
+**Language.** There is no Python in this project. Everything, the nearest-neighbour model, the weekly tuner and the
+neural network experiment included, is TypeScript run by Node 24 (GitHub Actions, a PC, the Docker spare) or by the
+Cloudflare Workers runtime. No machine-learning package is used: the maths is in `core/forecast`, about 2,000 lines.
+That is deliberate. The same file then runs unchanged in the Worker (which cannot run Python and has 10 ms of CPU per
+run on the free plan), in Docker and in GitHub Actions, so a model scored offline is exactly the model that answers an
+alert. A Python stack (pandas, scikit-learn, PyTorch) would need a second implementation of every feature in
+TypeScript for live use, and any difference between the two would silently ruin the forecasts (training/serving skew).
+
+### What is predicted (the targets)
+
+For every CONFIRMED EMA 9/15 cross the entry is the close of the cross candle. After it, `labelCross()`
+(`core/forecast/events.ts`) measures, from closed candles only:
+
+| Target | Exact meaning | Why |
+| --- | --- | --- |
+| Max run (`mfePct`) | Best move in the cross direction (highest high for bullish, lowest low for bearish) before the next opposite CONFIRMED cross, or the cap, in % of entry | How far the move goes while the EMA side holds: the main number |
+| Bars of the run (`runBars`, `runCapped`) | Candles until that opposite cross; at the cap (`capBars`, for example 96 on 15m = 24 h) it is only a lower bound and is shown as "over ..." | How long the move lasts |
+| Bars to peak, dip first (`barsToPeak`, `maePct`) | When the best point came, and the worst move against the cross before it | When to expect the top, how much heat comes first. A cross that never moves its way has no peak, so its dip is 0 (a known limit) |
+| Fixed window (`windowMaxPct`, `windowClosePct`) | Best move and close after a fixed number of candles (`windowBars`, editable in the panel) | A time-boxed view that does not depend on the next cross |
+| Chance of ±1% and ±2% (`reach1`, `reach2`) | Share of similar past crosses whose max run reached that level | A plain yes/no reading of the max run |
+
+A run becomes training data only after every candle it needs has closed (`completeAtStart`), so no future candle can
+leak into a forecast.
+
+### The features (the "pointers")
+
+`featuresAt()` (`core/forecast/features.ts`) turns the cross candle into 16 numbers. All use candles at or before the
+cross candle, live and in replay alike, and each is mirrored by the cross direction so that bigger always means
+"better for this cross".
+
+| Feature | How it is computed | Why it can matter |
+| --- | --- | --- |
+| `spread_atr` | (EMA 9 − EMA 15) / ATR 14, signed | A wide, decisive cross against a barely-there one |
+| `ema15_slope` | % change of EMA 15 over 3 candles, signed | Whether the slow average already turned |
+| `prev_run_mfe` | Max run of the previous (opposite) cross up to this one (`runMfe()`) | A strong move just ended, or a weak one |
+| `chop_14` | Choppiness Index 14 (`choppiness()`) | Sideways against trending, in one number |
+| `er_20` | Kaufman efficiency ratio over 20 candles | Net progress against total travel |
+| `crosses_50` | Confirmed crosses in the previous 49 candles | Many recent crosses = whipsaw |
+| `adx_14` | Wilder ADX 14 (`adx()`) | Trend strength (it lags: it is usually low right at a cross) |
+| `atr_pct` | ATR 14 as % of price | Scales every move: moves are learned in ATR units |
+| `atr_rank_100` | Percent rank of `atr_pct` over 100 candles | Quiet or wild compared with the coin's recent normal |
+| `bb_width_rank` | Percent rank of Bollinger width (20, 2) over 100 | Squeeze before expansion |
+| `ema200_side` | +1 if the close is on the cross's side of EMA 200, else −1 | With or against the long trend |
+| `htf_align` | EMA 9/15 side on the 4x higher timeframe (`higherTimeframeSide()`), signed | The bigger chart agrees or not |
+| `rsi_14` | Wilder RSI 14, mirrored for bearish | Stretched or fresh |
+| `range_pos_50` | Close position in the 50-candle high-low range, mirrored | Breaking out of the range or in its middle |
+| `vol_rel_20` | Volume / average of the previous 20 | Participation behind the cross |
+| `btc_ret_20` | BTCUSD % move over 20 candles on the same timeframe, signed | The market's tide |
+
+The default model compares 6 of them (`atr_pct`, `spread_atr`, `chop_14`, `crosses_50`, `htf_align`, `btc_ret_20`,
+see `DEFAULT_MODEL` in `core/forecast/config.ts`). The weekly tuner can switch any of the 16 in or out per timeframe
+and keeps a change only when it wins on crosses it never saw. All 16 are stored for every cross, so a new feature
+set never needs new history.
+
+### The models
+
+**1. Nearest-neighbour forecast (live).** `forecast()` in `core/forecast/model.ts`:
+
+1. `fitScaler()` puts each compared feature on one scale (median and interquartile range, clipped to ±5; a missing
+   value counts as the median), so no feature dominates by its units.
+2. `neighbourWeights()` measures how far every past cross is from the new one (`distance()`: mean absolute
+   difference), takes the k nearest (k = √N, between 15 and 40), gives each of them an equal share of half the
+   weight and spreads the other half over every past cross (`uniformShare`, so a forecast never rests on a few
+   lookalikes), and halves the weight of a cross every 180 days (`halfLifeDays`).
+3. `combine()` blends the coin's own crosses with all other coins' on that timeframe and side: own share
+   N / (N + 100), and only the pooled model below 30 own crosses (`minOwnEvents`, `poolPrior`).
+4. Every past move is divided by its own ATR % and multiplied by today's, so quiet and wild periods and different
+   coins share one history.
+5. `weightedQuantiles()` reads the 25%, 50% and 75% levels of each target off the weighted examples (the "range" is
+   that middle half; about half of real outcomes should land inside it).
+
+Confidence comes from the model's own walk-forward test (`evaluateSlice()`, `summarise()`, `confidenceOf()` in
+`core/forecast/evaluate.ts`): each of the coin's newest crosses (up to 150 per side) is forecast only from runs that
+had finished before it, exactly as a live forecast, and scored with the pinball (quantile) loss (`pinball()`,
+`rangeLoss()`) against the coin's plain average (`baselineMaxRun()`). High = 100+ runs, 30+ tested, 5% better than
+the average and an honest band (40 to 60% inside); Medium = 30+ tested and better than the average; Low otherwise.
+`spearman()` also reports whether bigger forecasts go with bigger actual moves.
+
+**2. Weekly tuning (offline, GitHub Actions).** `tuneTimeframe()` in `core/forecast/tune.ts` searches the
+nearest-neighbour settings per timeframe on the third quarter of each coin's crosses (`buildCases()`, `predict()`,
+`score()`, `neighbours()`, `featureToggles()`, `bestBandScale()`) and judges the winner once on the newest quarter. It is
+uploaded only if it beats the setting in use by 2% or more on 100+ crosses with an honest band.
+
+**3. Neural network experiment (offline, report only).** `core/forecast/nn.ts`: a 32 → 32 → 16 → 8 network (ReLU,
+AdamW, early stopping, 5 random starts averaged) that reads the 16 features, two "missing" flags, the timeframe, the
+side and the nearest-neighbour forecast itself (`rawInputs()`), and outputs a corrected max run and window close
+(median and band, in ATR units) and the ±1%/±2% chances. Trained with the same pinball loss (`lossAndGrad()`,
+`trainNet()`, `trainModel()`). `runExperiment()` (`core/forecast/experiment.ts`) trains month by month only on runs
+finished before each test month, picks how much of the correction to blend in on held-back history, and passes a
+timeframe only if it is 3% better than the nearest-neighbour forecast in each of the last 3 months on 300+ crosses.
+Nothing in the bot uses it yet; building it in (off by default) is phase 3, only for a timeframe that passes.
+
+**Why this approach and not another**
+
+| Option | Why not (now) |
+| --- | --- |
+| Gradient-boosted trees, random forests (Python) | Strong on tables like this, but they would need Python or a port in the Worker, and their trees retrain from scratch; a wrong port is train/serve skew |
+| Deep sequence models (LSTM, transformers) on raw candles | Need far more data than a few hundred crosses per coin, cannot train or run in 10 ms of CPU, and overfit noise |
+| TensorFlow.js, ONNX in the Worker | Packages too big for the Worker, and v1's TensorFlow.js code never worked; the plain TypeScript network does the same job |
+| Cloudflare Workers AI | Hosted general models only; no custom training on our data |
+| One global model for all coins | Coins differ; the blend gives each coin its own history with all coins as the fallback |
+| Nearest neighbours (chosen) | No training step at all: every finished run is learned the moment it is stored; explains itself ("25 similar of 120 crosses"); honest ranges instead of a single guess; a few ms per forecast; a new coin works from day one through the pooled model |
+
+The network is planned on top of the nearest-neighbour forecast, not instead of it: it only has to learn a correction,
+which needs far less data, and if it does not help, the gate keeps it out.
+
+### Sideways (choppy) market label
+
+**Why nearly every alert said choppy.** The old label fired when any of three tests passed: Choppiness 14 above 61.8,
+ADX 14 below 20, or 4+ crosses in 50 candles. Measured on real Delta India history (8 busiest coins, run on GitHub
+Actions with `scripts/chop-study.ts`, 2026-12-23) it fired on 48% to 53% of all crosses on every timeframe, almost
+entirely through ADX below 20. ADX lags: right after an EMA cross the trend has just turned, so ADX is usually low.
+And the flagged crosses did not move less than the rest (15m: median max run 2.17 ATR flagged against 2.15 for the
+rest), so the label carried no information.
+
+**The owner's rule in exact terms** (`sidewaysBox()` in `core/forecast/chop.ts`): on a higher timeframe, one of the
+last 6 closed candles is a big ("mother") candle, at least 1.5 typical candles long (a typical higher candle is the
+lower timeframe's ATR 14 just before it, times √(lower candles per higher candle)); every higher candle since has
+stayed inside its high-low range (wicks may poke out by 10% of the range, closes may not), at least one has closed,
+and the cross candle's close is inside the range. The alert then reads
+`⚠️ Market: sideways, inside the big 1h candle of 13:00 (100.8 to 103.2) for 3 candles`. Higher candles are built from
+the 150 candles the alert already has (`higherBars()`), so the label costs no extra Delta call.
+
+**What the study showed** (z is a Mann-Whitney score of flagged against the other crosses' max run; below −2 is
+unlikely to be luck; "under 1 ATR" is the share of crosses whose best move stayed under one ATR):
+
+| Alert | Old label fires | Old: flagged / rest max run (ATR), z | Box on | Box label fires | Box: flagged / rest max run (ATR), z | Under 1 ATR: flagged / rest |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1m | 48% | 2.82 / 3.44, −2.8 | none (5m and 15m showed nothing) | 0% | | |
+| 3m | 51% | 2.87 / 2.76, +0.3 | 15m | 12% | 2.57 / 2.84, −1.9 | 30% / 25% |
+| 5m | 53% | 2.36 / 2.68, −1.7 | 15m | 6% | 1.80 / 2.56, −3.0 | 36% / 26% |
+| 15m | 52% | 2.17 / 2.15, +0.1 | 1h | 11% | 1.57 / 2.24, −4.2 | 39% / 30% |
+| 30m | 52% | 2.21 / 2.04, +1.8 | 1h | 9% | 1.81 / 2.15, −2.2 | 39% / 30% |
+| 1h | 52% | 2.15 / 2.05, +0.3 | 4h | 17% | 1.74 / 2.13, −1.8 | 36% / 31% |
+| 4h | 53% | 1.91 / 1.61, +2.0 | none (1d went the wrong way) | 0% | | |
+
+**Weak spots found and how the rule handles them**
+
+- The box must be a near higher timeframe: about 2 to 4 alert candles per box candle. Using 4h for 15m alerts showed
+  nothing (z +0.1), and a daily box on 4h alerts picked crosses that ran further (z +1.5: often a breakout). So 1m
+  and 4h alerts get no sideways label.
+- A strict "fully inside" test breaks on one stray wick, so wicks may go 10% past the range; closes may not.
+- "Big" has to be measured against the candles before the mother candle, or a big candle raises its own bar.
+- Requiring 2+ inside candles found fewer real cases than 1 on most timeframes, so 1 closed inside candle is enough.
+- The label lowers the odds, it does not forbid the trade: on 15m, 61% of sideways crosses still ran at least 1 ATR.
+  With Hide choppy alerts on, about 1 in 9 of 15m alerts would be held back.
+
+The old three readings (Choppiness, ADX, crosses) stay in the model's features; they just no longer decide the label.
+Run the study again at any time: Actions > Choppy label study > Run workflow (it also runs on pull requests that
+change the rule).
+
+### Feedback loop and every scenario
+
+The loop closes without any manual step: an alert's cross is stored with its features as an open run → the run is
+measured when its candles have closed (`labelPass()`, `measure()`) → its forecast is scored (`scoreIfForecast()`)
+→ the run joins the history that the next forecast reads (no retraining needed) → each model is re-tested weekly
+(`evalSlice()`) and its confidence updated → the 09:00 report carries the day's scores and a CSV (`dailyCsv()`) →
+GitHub Actions re-tunes weekly and uploads only proven improvements (`applyTuning()`).
+
+| Scenario | What happens |
+| --- | --- |
+| Forecast switched off | All forecast work stops at once; open runs are marked stopped (`setEnabled()`, `stopOpenEvents()`) and measured again when it is back on (`reviveStopped()`) |
+| New coin on the watchlist | Its history loads page by page, newest first, BTC first on each timeframe (`backfillPage()`); until it has 30 runs per side its forecasts use all coins |
+| Coin leaves and comes back | Its stored history stays; only the gap is loaded. History of a coin gone 180 days is deleted, its runs are kept (`prune()`) |
+| Coin leaves with runs still open | Those series keep getting small top-ups until the runs are measured (`topUp()`) |
+| Margin changed | The history is replayed at the new margin (crosses differ); tuned settings made at another margin are not used (`modelFor()`) |
+| Fixed window changed | Finished runs get new window labels in place during the replay (`updateWindowLabels()`) |
+| Restart or Cloudflare replaces the instance | Everything is in the `fc_*` tables and the `fc_tuning` meta row, so work carries on; closes waiting in memory are lost, and their crosses come back through the replay (without a forecast reply) |
+| Alert hidden (Hide choppy) | The cross is still stored, forecast and scored, but no reply is sent |
+| Forecast reply more than 30 min late | Marked late and not sent (`forecastJob()`) |
+| Model switched off in the panel | No forecasts and no new history for it; marked "off" |
+| Free-plan daily limits near | Forecast work pauses until 00:00 UTC at 85,000 rows written or 4,000,000 read; alerts go on (`forecastPaused()`, `dropQueued()`) |
+| Candles missing for a run | Tried again later; after 2 days it is marked stopped |
+| Tuned setting arrives | Checked field by field (`checkModelConfig()`, `parseTuned()`); the model's test starts again with it |
+| Realtime forecasts on | A rougher forecast from the last closed candle; not stored or scored |
+
+**Base checks done on 2026-12-23** (all in this repository's tests): live features now equal replay features for the
+same cross (`test/forecast-service.test.ts` compares all 16). Two differences were fixed: `prev_run_mfe` was empty on
+almost every live cross (it waited for the previous run's window to finish) while replay had it, which taught the
+tuner and the network a pattern that never shows up live; and the EMA 200 side differed on about 3% of crosses because
+live features read only 320 candles (now 900, in replay too). A past cross with no usable ATR no longer counts as
+reaching +1%.
+
+### Diagram 1: how the AI part fits in and learns
+
+```mermaid
+flowchart TD
+  delta["Delta Exchange India<br/>public candles"] --> cycle["Engine.processSeries<br/>closed candles, CONFIRMED rule"]
+  cycle --> alert["CONFIRMED alert<br/>with sideways label"] --> tg["Telegram"]
+  cycle -- "recordClose" --> queue["ForecastService queue<br/>(memory)"]
+  queue -- "forecastJob, own wake-up" --> live["live event<br/>16 features, open run"]
+  live --> knn["forecast()<br/>nearest neighbours"]
+  knn --> reply["forecast reply<br/>to the alert"] --> tg
+  subgraph store["Durable Object SQLite (fc_* tables)"]
+    candles["fc_candles, fc_series"]
+    events["fc_event<br/>runs + labels"]
+    fcs["fc_forecast<br/>forecasts + scores"]
+    meta["meta row fc_tuning<br/>tuned settings"]
+  end
+  live --> events
+  knn --> fcs
+  bg["step(), every minute"] --> backfill["backfillPage / topUp"] --> candles
+  bg --> replay["replaySlice<br/>old crosses to runs"] --> events
+  bg --> label["labelPass<br/>measure finished runs"] --> events
+  label --> scoreF["scoreIfForecast"] --> fcs
+  bg --> test["evalSlice<br/>walk-forward test"] --> conf["confidence"] --> reply
+  events -- "history the next forecast reads" --> knn
+  fcs --> daily["dailyCsv<br/>09:00 report + CSV"] --> tg
+  subgraph gha["GitHub Actions, weekly (free)"]
+    tune["forecast-tune.ts<br/>tuneTimeframe"]
+    nn["nn-experiment.ts<br/>runExperiment, report only"]
+  end
+  events -- "GET /api/forecast/export" --> tune
+  events -- "GET /api/forecast/export" --> nn
+  tune -- "PUT /api/forecast/tuning<br/>only if 2% better" --> meta
+  meta -- "modelFor()" --> knn
+  nn -. "phase 3, only if it passes" .-> knn
+```
+
+### Diagram 2: from a candle close to the forecast reply (every call)
+
+```mermaid
+sequenceDiagram
+  participant E as Engine
+  participant C as chop.ts / service.chopInfo
+  participant M as messages.ts
+  participant S as ForecastService
+  participant D as ForecastDb
+  participant F as features.ts + indicators.ts
+  participant K as model.ts
+  participant R as render.ts
+  participant O as outbox / Telegram
+  E->>E: processSeries: evaluateConfirmed finds the cross
+  E->>C: safeChop then chopInfo(candles, tf, pair, margin)
+  C->>C: sidewaysBox: higherBars, atr (decides the label)
+  C->>C: choppiness, adx, replayCrosses (information)
+  E->>M: renderAlert: chopLine, boxWords
+  M->>O: alert queued and sent
+  E->>S: recordClose(candles, crosses, margin, chop)
+  Note over E,S: alerts are out, forecast work runs in its own wake-up
+  E->>E: forecastWake then makeForecasts
+  E->>S: makeForecasts then forecastJob (one piece per run)
+  S->>D: storeClose: putCandles, saveSeries
+  S->>S: insertLiveEvent
+  S->>D: lastCandles(900)
+  S->>F: replayCrosses, seriesIndicators, featuresAt
+  S->>S: prevRunMfe: runMfe (or previousEvent + candles)
+  S->>D: btcRet20 reads BTC candles
+  S->>D: insertEvent (open run, readyAt)
+  S->>D: unforecastedLive
+  S->>S: warm then cached: doneEvents, pooledEvents
+  S->>S: forecastFor: modelFor (tuned or DEFAULT_MODEL)
+  S->>K: forecast: combine, neighbourWeights, scalerFor, fitScaler, weightedQuantiles
+  S->>S: confidence: parseEval, confidenceOf
+  S->>D: insertForecast
+  S->>R: renderForecast: fmtSpan, boxWords
+  S-->>E: ForecastNote
+  E->>O: enqueueForecastNote (a reply to the alert), deliverNow
+```
+
+### Diagram 3: background work every minute (history, replay, feedback, test)
+
+```mermaid
+flowchart TD
+  wake["Engine.forecastWake"] --> fstep["Engine.forecastStep"] --> step["ForecastService.step"]
+  step --> rows["series rows: allSeries, seriesRow, saveSeries"]
+  step --> lp["labelPass"]
+  lp --> ready["db.readyEvents"]
+  lp --> meas["measure"] --> mc["db.candles, contiguousSegments,<br/>replayCrosses, labelCross"]
+  lp --> setl["db.setLabels / retryLater"]
+  lp --> sif["scoreIfForecast"] --> sc["db.forecastOf, rangeLoss, db.score"]
+  step --> quiet["topUp for BTC and coins with open runs"] --> put1["client.candles, db.putCandles"]
+  step --> hist["history turn: backfillPage"] --> put2["client.candles, closedOnly, db.putCandles, db.oldestStart"]
+  step --> mw["modelWork"]
+  mw --> rs["replaySlice"]
+  rs --> be["buildEvents"]
+  be --> be1["replayCrosses: evaluateConfirmed"]
+  be --> be2["seriesIndicators"]
+  be --> be3["labelCross"]
+  be --> be4["runMfe (prev_run_mfe)"]
+  be --> be5["sidewaysBox (choppy flag)"]
+  be --> be6["featuresAt"]
+  rs --> ins["db.insertEvent / updateWindowLabels"]
+  mw --> ev["evalSlice"]
+  ev --> evl["modelFor, modelConfigKey, parseEval"]
+  ev --> evd["cached: db.doneEvents, db.pooledEvents"]
+  ev --> evs["evaluateSlice: forecast, rangeLoss, pinball, baselineMaxRun"]
+  ev --> sum["summarise: spearman, ranks, confidenceOf"]
+  wake -. "daily" .-> prune["prune: pruneUnwatched, trimBefore"]
+  wake -. "limits" .-> pause["Engine.forecastPaused then dropQueued"]
+```
+
+### Diagram 4: features and indicators (who computes what)
+
+```mermaid
+flowchart LR
+  si["seriesIndicators"] --> atr["atr"] --> tr["trueRanges"]
+  si --> pr1["percentRank of atr_pct"]
+  si --> bb["bollingerWidthPct"] --> pr2["percentRank"]
+  si --> ch["choppiness"] --> tr
+  si --> er["efficiencyRatio"]
+  si --> ad["adx"] --> tr
+  si --> rs["rsi"]
+  si --> ema["emaAligned 9, 15, 200"]
+  si --> htf["higherTimeframeSide"] --> ema
+  fa["featuresAt"] --> si
+  fa --> f16["16 features"]
+  rc["replayCrosses"] --> evc["evaluateConfirmed (the alert rule)"]
+  fa -. "crosses_50 from" .-> rc
+  rm["runMfe"] --> f16
+  box["sidewaysBox"] --> hb["higherBars"]
+  box --> atr
+  ci["chopInfo"] --> box
+  ci --> ch
+  ci --> ad
+  ci --> rc
+```
+
+### Diagram 5: weekly tuning and the neural network experiment (GitHub Actions)
+
+```mermaid
+flowchart TD
+  cron["forecast-tune.yml<br/>Sun 20:30 UTC"] --> ft["scripts/forecast-tune.ts"]
+  cron2["nn-experiment.yml<br/>Sun 22:30 UTC"] --> ne["scripts/nn-experiment.ts"]
+  ft --> dl["download: GET /api/forecast/export<br/>(key FORECAST_API_KEY)"]
+  ne --> dl
+  dl --> api["http.ts tunerApi then Engine.forecastExport then ForecastService.exportPage then db.exportDone"]
+  dl --> te["toEvents"]
+  te --> tt["tuneTimeframe"]
+  tt --> bc["buildCases"]
+  tt --> pd["predict: forecast"]
+  tt --> scr["score: rangeLoss, spearman"]
+  tt --> nb["neighbours, featureToggles"]
+  tt --> bbs["bestBandScale"]
+  tt -- "accepted" --> up["PUT /api/forecast/tuning"]
+  up --> at["Engine.applyForecastTuning then ForecastService.applyTuning:<br/>parseTuned, checkModelConfig, db.setTuning"]
+  at --> mf["modelFor: used by the next forecast and test"]
+  te --> rx["runExperiment"]
+  rx --> kr["knnRows: forecast as the bot would"]
+  rx --> ri["rawInputs, fitInputScaler, scaleInputs"]
+  rx --> tm["trainModel then trainNet"]
+  tm --> tn["initNet, seeded, forward, backward,<br/>exampleGradient, lossAndGrad, meanLoss"]
+  rx --> pn["predictNn"]
+  rx --> sco["scores, verdicts"]
+  sco --> sum2["job summary (report only)"]
+```
+
+### Diagram 6: control panel, settings and the daily file
+
+```mermaid
+flowchart LR
+  app["Forecast models panel<br/>(forecastapp.ts)"] --> get["GET /api/forecast"]
+  get --> fapi["http.ts forecastApi"] --> panel["Engine.forecastPanel"]
+  panel --> st["ForecastService.status:<br/>eventCounts, recentInside, lastForecastAt"]
+  panel --> ts["tuningStatus: modelFor"]
+  fapi --> fm["Engine.forecastModel then detail:<br/>modelCounts, doneEvents, runStats,<br/>recentEvents, recentForecasts"]
+  app --> post["POST /api/forecast"] --> upd["Engine.updateSettings<br/>(Forecast, Hide choppy, realtime,<br/>windows, model on/off)"]
+  post --> rt["Engine.resetForecastTuning then resetTuning"]
+  upd --> se["ForecastService.setEnabled"]
+  bot["bot.ts /settings buttons fc, hc, aa"] --> upd
+  rep["Engine.dailyReportIfDue"] --> csv["ForecastService.dailyCsv:<br/>db.scored, csvRow, csvField"]
+  csv --> doc["report line + CSV file reply"]
+```
+
+### Where each function lives
+
+| File | Functions |
+| --- | --- |
+| `core/forecast/config.ts` | `FORECAST_RULES`, `FEATURE_NAMES`, `DEFAULT_MODEL`, `MODEL_LIMITS`, `checkModelConfig`, `modelConfigKey`, `FEATURE_WARMUP_BARS` |
+| `core/forecast/indicators.ts` | `trueRanges`, `atr`, `emaAligned`, `rsi`, `adx`, `choppiness`, `efficiencyRatio`, `bollingerWidthPct`, `percentRank` |
+| `core/forecast/features.ts` | `seriesIndicators`, `higherTimeframeSide`, `featuresAt`, `featureList` |
+| `core/forecast/events.ts` | `replayCrosses`, `labelCross`, `runMfe`, `contiguousSegments` |
+| `core/forecast/chop.ts` | `BOX_TIMEFRAME`, `BOX_RULES`, `higherBars`, `sidewaysBox` |
+| `core/forecast/dataset.ts` | `buildEvents` |
+| `core/forecast/model.ts` | `fitScaler`, `distance`, `neighbourWeights`, `weightedQuantile(s)`, `forecast`, `baselineMaxRun` (inside: `scaled`, `scalerFor`, `combine`) |
+| `core/forecast/evaluate.ts` | `pinball`, `rangeLoss`, `emptySums`, `spearman`, `testStart`, `evaluateSlice`, `summarise`, `walkForward`, `confidenceOf` |
+| `core/forecast/history.ts` | `fetchHistory` (scripts) |
+| `core/forecast/db.ts` | `ForecastDb`: candles (`putCandles`, `candles`, `lastCandles`, `oldestStart`, `trimBefore`), series (`series`, `allSeries`, `saveSeries`), runs (`insertEvent`, `setLabels`, `updateWindowLabels`, `doneEvents`, `pooledEvents`, `previousEvent`, `readyEvents`, `retryLater`, `openSeries`, `stopOpenEvents`, `reviveStopped`), forecasts (`insertForecast`, `forecastOf`, `score`, `scored`), panel and export (`eventCounts`, `modelCounts`, `recentEvents`, `recentForecasts`, `recentInside`, `lastForecastAt`, `exportDone`, `tuning`, `setTuning`, `pruneUnwatched`) |
+| `core/forecast/service.ts` | `chopInfo`; `ForecastService`: `recordClose`, `forecastJob`, `makeForecasts`, `realtimeForecast`, `step`, `prune`, `dropQueued`, `setEnabled`, `modelFor`, `exportPage`, `applyTuning`, `resetTuning`, `tuningStatus`, `status`, `detail`, `dailyCsv` (inside: `storeClose`, `insertLiveEvent`, `featuresAt`, `prevRunMfe`, `btcRet20`, `forecastFor`, `warm`, `cached`, `confidence`, `modelWork`, `backfillPage`, `topUp`, `replaySlice`, `labelPass`, `measure`, `scoreIfForecast`, `evalSlice`, `tuning`) |
+| `core/forecast/render.ts` | `renderForecast`, `chopLine`, `boxWords`, `fmtSpan`, `csvField`, `csvRow` |
+| `core/forecast/tune.ts` | `tuneTimeframe` (inside: `buildCases`, `predict`, `score`, `neighbours`, `featureToggles`, `bestBandScale`) |
+| `core/forecast/nn.ts` | `seeded`, `rawInputs`, `fitInputScaler`, `scaleInputs`, `initNet`, `forward`, `lossAndGrad`, `predictNn`, `exampleGradient`, `meanLoss`, `trainNet`, `trainModel` (inside: `backward`) |
+| `core/forecast/experiment.ts` | `runExperiment` (inside: `knnRows`, `scores`, `verdicts`) |
+| `core/app/engine.ts` | `processSeries` (alert + `recordClose`), `forecastWake`, `makeForecasts`, `forecastStep`, `enqueueForecastNote`, `forecastPaused`, `forecastPanel`, `forecastModel`, `forecastExport`, `applyForecastTuning`, `resetForecastTuning`, `dailyReportIfDue` |
+| `scripts/` | `forecast-tune.ts`, `nn-experiment.ts`, `forecast-data.ts` (`download`, `toEvents`), `forecast-measure.ts`, `chop-study.ts` |
 
 ## Security
 

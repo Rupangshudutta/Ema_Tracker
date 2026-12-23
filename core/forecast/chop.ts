@@ -48,7 +48,7 @@ export interface BoxRules {
   wickTolerance: number;
 }
 
-/** Defaults chosen from the real-data study in README.md ("Choppy market"). */
+/** Defaults chosen from the real-data study in README.md ("Sideways (choppy) market label"). */
 export const BOX_RULES: BoxRules = { bigAtLeast: 1.5, minInside: 1, lookbackBars: 6, wickTolerance: 0.1 };
 
 /** The sideways box found at a cross: the mother candle and how many closed higher candles stayed inside it. */

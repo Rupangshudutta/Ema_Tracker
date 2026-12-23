@@ -63,6 +63,17 @@ describe('engine: choppy market (owner-approved)', () => {
   });
 });
 
+describe('engine: readings stored by the old choppy rule', () => {
+  it('are not used after the update (the next close stores a sideways-box reading)', () => {
+    const engine = makeEngine(world());
+    engine.store.setMeta('chop:ZIGUSD|15m', JSON.stringify({ choppy: true, chop: 66, adx: 14, crosses50: 5 }));
+    engine.store.setMeta('chop:ZIGUSD|5m', JSON.stringify({ choppy: true, box: { timeframe: '15m', start: START, high: 2, low: 1, size: 2, inside: 1 }, chop: 50, adx: 30, crosses50: 1 }));
+    const chopOf = (k: string): unknown => (engine as unknown as { chopOf(k: string): unknown }).chopOf(k);
+    assert.equal(chopOf('ZIGUSD|15m'), null);
+    assert.equal((chopOf('ZIGUSD|5m') as { choppy: boolean }).choppy, true);
+  });
+});
+
 describe('engine: Hide choppy keeps each alert story whole', () => {
   it('a REALTIME alert that was sent always gets its result, even when the close reads choppy', async () => {
     const w = world(boxPrice);

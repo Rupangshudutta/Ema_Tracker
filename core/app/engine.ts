@@ -368,6 +368,8 @@ export class Engine {
       let v: ChopInfo | null = null;
       try {
         v = raw ? (JSON.parse(raw) as ChopInfo) : null;
+        // A reading stored by the old three-test rule (no box) is not used: the next close stores a new one.
+        if (v && !('box' in v)) v = null;
       } catch {
         v = null;
       }
