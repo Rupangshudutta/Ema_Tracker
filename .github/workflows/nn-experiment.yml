@@ -1,7 +1,8 @@
-# Weekly neural network experiment (phase 2 of the neural network plan): downloads the bot's finished crosses and
-# checks whether a small network on top of the forecast beats it on the newest months. It only reports: the verdict
-# per timeframe is in the job summary and the result file. It uploads nothing to the Worker and changes nothing in
-# the bot. Free on GitHub-hosted runners for this public repository.
+# Weekly neural network job (phases 2 and 4 of the neural network plan): downloads the bot's finished crosses, checks
+# whether a small network on top of the forecast beats it on the newest months, and uploads the network for the
+# timeframes that pass. The bot uses an uploaded network only while the Neural network switch in the Forecast models
+# panel is on (off by default). The verdict per timeframe is in the job summary and the result file.
+# Free on GitHub-hosted runners for this public repository.
 #
 # Needs the repository secret FORECAST_API_KEY (the same value as the Worker secret of that name). Until it is set,
 # the job says so and ends without failing. Optional repository variable FORECAST_BASE_URL.
@@ -20,6 +21,10 @@ on:
         description: 'Nets averaged per model'
         type: number
         default: 5
+      apply:
+        description: 'Upload the networks that pass'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -44,7 +49,10 @@ jobs:
           FORECAST_BASE_URL: ${{ vars.FORECAST_BASE_URL }}
           MONTHS: ${{ inputs.months || 3 }}
           SEEDS: ${{ inputs.seeds || 5 }}
-        run: node scripts/nn-experiment.ts --months="$MONTHS" --seeds="$SEEDS" --out=nn-result.json --summary="$GITHUB_STEP_SUMMARY"
+          APPLY: ${{ github.event_name == 'schedule' || inputs.apply }}
+        run: |
+          if [ "$APPLY" = "true" ]; then flag=--apply; else flag=; fi
+          node scripts/nn-experiment.ts $flag --months="$MONTHS" --seeds="$SEEDS" --out=nn-result.json --summary="$GITHUB_STEP_SUMMARY"
       - name: Keep the result
         if: always()
         uses: actions/upload-artifact@v4

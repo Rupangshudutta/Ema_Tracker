@@ -393,6 +393,26 @@ export class ForecastDb {
     else this.sql.run("INSERT INTO meta (key, value) VALUES ('fc_tuning', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", json);
   }
 
+  /** The weekly job's neural network for one timeframe (one meta row each, about 80 KB, read once per restart). */
+  neural(tf: string): string | null {
+    return this.sql.all<{ value: string }>('SELECT value FROM meta WHERE key = ?', `fc_nn:${tf}`)[0]?.value ?? null;
+  }
+
+  setNeural(tf: string, json: string | null): void {
+    if (json === null) this.sql.run('DELETE FROM meta WHERE key = ?', `fc_nn:${tf}`);
+    else this.sql.run('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', `fc_nn:${tf}`, json);
+  }
+
+  /** A small summary of the stored networks (no weights), so the control panel never reads the big rows. */
+  neuralIndex(): string | null {
+    return this.sql.all<{ value: string }>("SELECT value FROM meta WHERE key = 'fc_nn_index'")[0]?.value ?? null;
+  }
+
+  setNeuralIndex(json: string | null): void {
+    if (json === null) this.sql.run("DELETE FROM meta WHERE key = 'fc_nn_index'");
+    else this.sql.run("INSERT INTO meta (key, value) VALUES ('fc_nn_index', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", json);
+  }
+
   /** Drops candle chunks of coins not watched since `before` (their small event rows stay). */
   pruneUnwatched(before: number): void {
     for (const s of this.allSeries()) {

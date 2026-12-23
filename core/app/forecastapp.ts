@@ -3,7 +3,8 @@
 // download, replay and test have got, how many runs it has learned from, its confidence, and an on/off switch.
 // Tapping a model opens its detail view: the real data behind the card (history, replay, what it learned, its test,
 // live forecasts and their outcomes, the newest runs). The Tuned settings section shows what the weekly tuner (GitHub
-// Actions, scripts/forecast-tune.ts) set per timeframe, with a button to go back to the default setting.
+// Actions, scripts/forecast-tune.ts) set per timeframe, with a button to go back to the default setting; the Neural
+// network section shows the networks the weekly job uploaded (scripts/nn-experiment.ts), each with a Remove button.
 // Same security as the coin picker: the server checks the Telegram signature and the admin list on every call.
 // All data is put on the page with textContent, never as HTML.
 import { TIMEFRAMES, TIMEFRAME_MS } from '../config/settings.ts';
@@ -104,6 +105,11 @@ export const FORECAST_APP_HTML = `<!doctype html>
     <div class="hint">The weekly tuner tries other model settings on finished runs and uploads one only if it beats the setting in use by 2% or more on runs it never tuned on. A new setting starts each model's test again.</div>
     <div id="tuning" class="list"></div>
   </div>
+  <h2>Neural network</h2>
+  <div class="card">
+    <div class="hint">A small network on top of the forecast, trained weekly on GitHub. It is uploaded for a timeframe only after it beat the plain forecast by 3% or more in each of the last 3 months. The Neural network switch above decides whether forecasts use it.</div>
+    <div id="neural" class="list"></div>
+  </div>
   <h2>Models</h2>
   <div id="models" aria-live="polite"></div>
 </main>
@@ -202,6 +208,9 @@ export const FORECAST_APP_JS = String.raw`(function () {
     }));
     box.appendChild(toggle('Hide choppy alerts', s.hideChoppy ? 'Confirmed and realtime alerts in a choppy market are not sent (still counted and learned from).' : 'Choppy alerts are sent with a ⚠️ choppy line.', s.hideChoppy, function () {
       send({ action: 'settings', hideChoppy: !s.hideChoppy }, s.hideChoppy ? 'Choppy alerts are sent again' : 'Choppy alerts hidden');
+    }));
+    box.appendChild(toggle('Neural network', s.neural ? 'Timeframes with a network that passed its test use it on top of the forecast; others keep the plain forecast.' : 'Off: every forecast is the plain nearest-neighbour forecast.', s.neural, function () {
+      send({ action: 'settings', neural: !s.neural }, s.neural ? 'Neural network off' : 'Neural network on');
     }));
     box.appendChild(toggle('Realtime forecasts', s.realtime ? 'REALTIME alerts also get a forecast reply (rougher: the candle is still open).' : 'Off: only CONFIRMED alerts get a forecast.', s.realtime, function () {
       send({ action: 'settings', realtime: !s.realtime }, s.realtime ? 'Realtime forecasts off' : 'Realtime forecasts on');
@@ -515,6 +524,7 @@ export const FORECAST_APP_JS = String.raw`(function () {
     }
     renderSettings();
     renderTuning();
+    renderNeural();
     renderModels();
   }
 
@@ -546,6 +556,35 @@ export const FORECAST_APP_JS = String.raw`(function () {
       box.appendChild(it);
     });
     if (!any) box.appendChild(el('div', 'sub', 'Every timeframe uses the default setting. The tuner runs weekly once FORECAST_API_KEY is set (see README).'));
+  }
+
+  function renderNeural() {
+    var box = document.getElementById('neural');
+    box.textContent = '';
+    var list = state.data.neural || [];
+    var on = !!(state.data.settings && state.data.settings.neural);
+    var any = false;
+    list.forEach(function (n) {
+      if (!n.trained) return;
+      any = true;
+      var it = el('div', 'item');
+      var left = el('div', 'grow');
+      left.appendChild(el('div', 'title', n.timeframe + (n.active ? (on ? ' · in use' : ' · ready (switch is off)') : ' · not in use (trained at another margin)')));
+      var m = n.metrics || {};
+      left.appendChild(el('div', 'sub', 'trained ' + when(n.trainedAt) + ' · ' + (m.gain >= 0 ? '+' : '') + ((m.gain || 0) * 100).toFixed(1) + '% vs the plain forecast · in range ' + pct(m.coverage) + ' · ' + m.tested + ' runs tested over ' + m.months + ' months · uses ' + Math.round((n.blend || 0) * 100) + '% of its correction'));
+      var b = el('button', 'switch', 'Remove');
+      b.type = 'button';
+      b.setAttribute('aria-label', 'Remove the network on ' + n.timeframe);
+      b.addEventListener('click', function () {
+        send({ action: 'neural-reset', timeframe: n.timeframe }, n.timeframe + ' back to the plain forecast');
+      });
+      var row = el('div', 'row');
+      row.appendChild(left);
+      row.appendChild(b);
+      it.appendChild(row);
+      box.appendChild(it);
+    });
+    if (!any) box.appendChild(el('div', 'sub', 'No timeframe has a network yet. The weekly job uploads one only when it passes its test on your finished runs.'));
   }
 
   document.getElementById('saveWindows').addEventListener('click', function () {

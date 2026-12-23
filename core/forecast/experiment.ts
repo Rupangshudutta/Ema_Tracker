@@ -9,7 +9,7 @@ import type { Timeframe } from '../config/settings.ts';
 import { DEFAULT_MODEL, type ModelConfig } from './config.ts';
 import { rangeLoss, spearman } from './evaluate.ts';
 import { forecast, type Forecast, type LabeledEvent, type Range } from './model.ts';
-import { fitInputScaler, predictNn, rawInputs, scaleInputs, trainModel, type Example, type TrainOptions } from './nn.ts';
+import { correctForecast, fitInputScaler, predictNn, rawInputs, scaleInputs, trainModel, type Example, type NnModel, type TrainOptions } from './nn.ts';
 
 export interface ExperimentOptions {
   /** How many of the newest calendar months are test months. */
@@ -73,6 +73,10 @@ export interface TimeframeVerdict {
   timeframe: Timeframe;
   months: number;
   tested: number;
+  /** Smallest gain of the gate months, share of the band that held the actual run, and the mean ranking score. */
+  gain: number;
+  coverage: number;
+  rank: number;
   passed: boolean;
   reason: string;
 }
@@ -135,8 +139,6 @@ const target = (e: LabeledEvent): Example['t'] => ({
   reach2: e.labels.mfePct >= 2 ? 1 : 0
 });
 
-const blendRange = (a: Range, b: Range, g: number): Range => ({ p25: a.p25 + g * (b.p25 - a.p25), p50: a.p50 + g * (b.p50 - a.p50), p75: a.p75 + g * (b.p75 - a.p75) });
-
 function scores(items: readonly { range: Range; reach1: number; actual: number }[]): Scores {
   let loss = 0;
   let inside = 0;
@@ -182,12 +184,17 @@ export function runExperiment(events: readonly LabeledEvent[], configs: Partial<
     const valid = history.slice(cut);
     for (const tf of [...new Set(test.map(r => r.e.timeframe))].sort()) {
       // The blend for this timeframe is picked on held-back history only (0 = the network is not used).
-      const v = valid.filter(r => r.e.timeframe === tf).map(r => ({ r, nn: nnOf(r) }));
+      const v = valid.filter(r => r.e.timeframe === tf).map(r => ({ r }));
       let blend = 0;
       let bestLoss = Number.POSITIVE_INFINITY;
       for (const g of BLENDS) {
         if (!v.length) break;
-        const l = scores(v.map(({ r, nn }) => ({ range: blendRange(r.knn.maxRun, nn.maxRun, g), reach1: r.knn.reach1 + g * (nn.reach1 - r.knn.reach1), actual: r.e.labels.mfePct }))).loss;
+        const l = scores(
+          v.map(({ r }) => {
+            const c = correctForecast(model, g, r.knn, r.e.features, r.e.timeframe, r.e.direction) ?? r.knn;
+            return { range: c.maxRun, reach1: c.reach1, actual: r.e.labels.mfePct };
+          })
+        ).loss;
         if (l < bestLoss - 1e-12) {
           bestLoss = l;
           blend = g;
@@ -196,7 +203,13 @@ export function runExperiment(events: readonly LabeledEvent[], configs: Partial<
       const t = test.filter(r => r.e.timeframe === tf).map(r => ({ r, nn: nnOf(r) }));
       const knn = scores(t.map(({ r }) => ({ range: r.knn.maxRun, reach1: r.knn.reach1, actual: r.e.labels.mfePct })));
       const nn = scores(t.map(({ r, nn: p }) => ({ range: p.maxRun, reach1: p.reach1, actual: r.e.labels.mfePct })));
-      const blended = scores(t.map(({ r, nn: p }) => ({ range: blendRange(r.knn.maxRun, p.maxRun, blend), reach1: r.knn.reach1 + blend * (p.reach1 - r.knn.reach1), actual: r.e.labels.mfePct })));
+      // Scored exactly as the bot would use it (correctForecast), so a pass here means the same numbers live.
+      const blended = scores(
+        t.map(({ r }) => {
+          const c = correctForecast(model, blend, r.knn, r.e.features, r.e.timeframe, r.e.direction) ?? r.knn;
+          return { range: c.maxRun, reach1: c.reach1, actual: r.e.labels.mfePct };
+        })
+      );
       out.push({ month, timeframe: tf, trainedOn: cut, blend, knn, nn, blended, gain: knn.loss > 0 ? 1 - blended.loss / knn.loss : Number.NaN });
     }
   }
@@ -217,7 +230,51 @@ function verdicts(results: readonly MonthResult[], o: ExperimentOptions): Timefr
     else if (tested < o.minTested) reason = `only ${tested} crosses tested, need ${o.minTested}`;
     else if (!last.every(r => r.gain >= o.minGain)) reason = `not ${(o.minGain * 100).toFixed(0)}% better in every month (${last.map(r => `${(r.gain * 100).toFixed(1)}%`).join(', ')})`;
     else if (!(coverage >= o.coverage[0] && coverage <= o.coverage[1])) reason = `band held ${(coverage * 100).toFixed(0)}% of actual runs, need ${o.coverage[0] * 100} to ${o.coverage[1] * 100}%`;
-    out.push({ timeframe: tf, months: last.length, tested, passed: reason === '', reason });
+    const ranks = last.map(r => r.blended.rank).filter(Number.isFinite);
+    const gain = last.length ? Math.min(...last.map(r => r.gain)) : Number.NaN;
+    out.push({ timeframe: tf, months: last.length, tested, gain, coverage, rank: ranks.length ? ranks.reduce((a, b) => a + b, 0) / ranks.length : Number.NaN, passed: reason === '', reason });
   }
   return out;
+}
+
+export interface FinalModel {
+  model: NnModel;
+  /** Share of the network's correction to use, per timeframe, picked on the newest held-back crosses. */
+  blends: Partial<Record<Timeframe, number>>;
+  trainedOn: number;
+}
+
+/**
+ * The model the weekly job uploads for the timeframes that passed: trained the same way as in each test month, but
+ * on every cross whose run had finished by `now`, with the newest share held back to stop training and pick the blend.
+ * Null when there is too little history.
+ */
+export function trainFinal(events: readonly LabeledEvent[], configs: Partial<Record<Timeframe, ModelConfig>>, now: number, options: Partial<ExperimentOptions> = {}): FinalModel | null {
+  const o: ExperimentOptions = { ...DEFAULT_EXPERIMENT, ...options };
+  const history = knnRows(events, configs, o)
+    .filter(r => r.e.labels.completeAtStart < now)
+    .sort((a, b) => a.e.candleStart - b.e.candleStart);
+  if (history.length < 50) return null;
+  const cut = Math.floor(history.length * (1 - o.validShare));
+  const raw = (r: Row): number[] => rawInputs(r.e.features, r.e.timeframe, r.e.direction, r.knn);
+  const scaler = fitInputScaler(history.slice(0, cut).map(raw));
+  const ex = (r: Row): Example => ({ x: scaleInputs(scaler, raw(r)), t: target(r.e) });
+  const valid = history.slice(cut);
+  const model = trainModel(scaler, history.slice(0, cut).map(ex), valid.map(ex), o.seeds, { ...o.train, seed: 1 });
+  const blends: Partial<Record<Timeframe, number>> = {};
+  for (const tf of [...new Set(valid.map(r => r.e.timeframe))]) {
+    const v = valid.filter(r => r.e.timeframe === tf);
+    let best = Number.POSITIVE_INFINITY;
+    for (const g of BLENDS) {
+      const l = scores(v.map(r => {
+        const c = correctForecast(model, g, r.knn, r.e.features, r.e.timeframe, r.e.direction) ?? r.knn;
+        return { range: c.maxRun, reach1: c.reach1, actual: r.e.labels.mfePct };
+      })).loss;
+      if (l < best - 1e-12) {
+        best = l;
+        blends[tf] = g;
+      }
+    }
+  }
+  return { model, blends, trainedOn: cut };
 }

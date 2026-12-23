@@ -16,6 +16,7 @@ import { contiguousSegments, labelCross, replayCrosses } from './events.ts';
 import { featuresAt, isChoppy, seriesIndicators } from './features.ts';
 import { adx, choppiness } from './indicators.ts';
 import { forecast, type Forecast, type LabeledEvent, type Range } from './model.ts';
+import { checkNnModel, correctForecast, type NnModel } from './nn.ts';
 import { csvRow, renderForecast, type ChopInfo } from './render.ts';
 
 const DAY_MS = 86_400_000;
@@ -63,6 +64,30 @@ export interface TuningStatus {
   metrics: TunedModel['metrics'] | null;
   config: ModelConfig;
 }
+
+/** The weekly job's neural network for one timeframe (scripts/nn-experiment.ts --apply), with what it scored. */
+export interface NeuralModel {
+  model: NnModel;
+  /** Share of the network's correction used on this timeframe (0 to 1). */
+  blend: number;
+  trainedAt: number;
+  margin: number;
+  metrics: { events: number; tested: number; months: number; gain: number; coverage: number; rank: number | null };
+}
+
+/** One timeframe's network as the control panel shows it. */
+export interface NeuralStatus {
+  timeframe: Timeframe;
+  trained: boolean;
+  /** False when the network was trained at another margin (the plain forecast is used until the next run). */
+  active: boolean;
+  trainedAt: number | null;
+  blend: number | null;
+  metrics: NeuralModel['metrics'] | null;
+}
+
+/** What a network upload must show before the Worker uses it (the plan's gate; the weekly job checks the same). */
+export const NEURAL_GATE = { minGain: 0.03, minTested: 300, minMonths: 3, coverage: [0.4, 0.6] } as const;
 
 /** Most crosses one download page may hold. */
 export const EXPORT_MAX = 1000;
@@ -216,6 +241,38 @@ function parseTuned(v: unknown): TunedModel | null {
   };
 }
 
+/** A stored or uploaded network, checked; null with the reasons when any part is wrong or it misses the gate. */
+function parseNeural(v: unknown): { ok: true; value: NeuralModel } | { ok: false; errors: string[] } {
+  if (typeof v !== 'object' || v === null) return { ok: false, errors: ['must be an object'] };
+  const r = v as Record<string, unknown>;
+  const errors: string[] = [];
+  const num = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+  const model = checkNnModel(r.model);
+  if (!model.ok) errors.push(...model.errors);
+  if (!num(r.blend) || r.blend <= 0 || r.blend > 1) errors.push('blend must be above 0 and at most 1');
+  if (!num(r.trainedAt) || !num(r.margin)) errors.push('trainedAt and margin must be numbers');
+  const m = r.metrics as Record<string, unknown> | null | undefined;
+  if (typeof m !== 'object' || m === null || ![m.events, m.tested, m.months, m.gain, m.coverage].every(num)) errors.push('metrics must be numbers (events, tested, months, gain, coverage)');
+  else {
+    const g = NEURAL_GATE;
+    if ((m.gain as number) < g.minGain || (m.tested as number) < g.minTested || (m.months as number) < g.minMonths || (m.coverage as number) < g.coverage[0] || (m.coverage as number) > g.coverage[1]) {
+      errors.push(`metrics miss the gate (gain ${g.minGain * 100}%+, ${g.minTested}+ tested, ${g.minMonths}+ months, band ${g.coverage[0] * 100} to ${g.coverage[1] * 100}%)`);
+    }
+  }
+  if (errors.length || !model.ok) return { ok: false, errors };
+  const mm = m as Record<string, number>;
+  return {
+    ok: true,
+    value: {
+      model: model.value,
+      blend: r.blend as number,
+      trainedAt: r.trainedAt as number,
+      margin: r.margin as number,
+      metrics: { events: mm.events!, tested: mm.tested!, months: mm.months!, gain: mm.gain!, coverage: mm.coverage!, rank: num(mm.rank) ? mm.rank : null }
+    }
+  };
+}
+
 const quantile = (sorted: readonly number[], q: number): number => {
   const pos = (sorted.length - 1) * q;
   const lo = Math.floor(pos);
@@ -260,6 +317,10 @@ export class ForecastService {
   private toppedAt = new Map<string, number>();
   /** Tuned settings by timeframe, read once from storage and replaced when the tuner uploads. */
   private tunedCache: Partial<Record<Timeframe, TunedModel>> | null = null;
+  /** Networks by timeframe, each read from storage the first time it is needed (null = none stored). */
+  private neuralCache = new Map<Timeframe, NeuralModel | null>();
+  /** The summary of the stored networks for the control panel. */
+  private neuralIndexCache: Partial<Record<Timeframe, Omit<NeuralModel, 'model'>>> | null = null;
 
   constructor(db: ForecastDb, pair: EmaPair, print: (line: string) => void = () => {}) {
     this.db = db;
@@ -436,8 +497,11 @@ export class ForecastService {
   private forecastFor(symbol: string, tf: Timeframe, direction: Direction, x: Features, margin: number, now: number, s: UserSettings): { forecast: Forecast; confidence: Confidence; windowBars: number } | null {
     const own = this.cached(`own|${symbol}|${tf}|${direction}|${margin}`, now, () => this.db.doneEvents(symbol, tf, direction, margin, OWN_LIMIT));
     const pooled = this.cached(`pool|${symbol}|${tf}|${direction}|${margin}`, now, () => this.db.pooledEvents(tf, direction, margin, symbol, POOL_LIMIT));
-    const f = forecast(own, pooled, x, now, this.modelFor(tf, margin));
-    if (!f) return null;
+    const knn = forecast(own, pooled, x, now, this.modelFor(tf, margin));
+    if (!knn) return null;
+    // With the Neural network switch on, a timeframe whose network passed its test gets the network's correction.
+    const nn = s.forecast.neural ? this.neuralFor(tf, margin) : null;
+    const f = (nn && correctForecast(nn.model, nn.blend, knn, x, tf, direction)) ?? knn;
     return { forecast: f, confidence: this.confidence(symbol, tf, direction), windowBars: windowBarsFor(s, tf) };
   }
 
@@ -887,6 +951,84 @@ export class ForecastService {
     return TIMEFRAMES.map(tf => {
       const m = t[tf];
       return { timeframe: tf, tuned: !!m, active: !!m && Math.abs(m.margin - margin) < 1e-9, tunedAt: m?.tunedAt ?? null, metrics: m?.metrics ?? null, config: this.modelFor(tf, margin) };
+    });
+  }
+
+  // ================================================================ the neural network (the weekly job)
+
+  private neural(tf: Timeframe): NeuralModel | null {
+    if (this.neuralCache.has(tf)) return this.neuralCache.get(tf)!;
+    // Stored networks are checked again: a bad row means the plain forecast, never a broken one.
+    const raw = safeJson<unknown>(this.db.neural(tf));
+    const parsed = raw === null ? null : parseNeural(raw);
+    const v = parsed?.ok ? parsed.value : null;
+    this.neuralCache.set(tf, v);
+    return v;
+  }
+
+  /** The network forecasts use on a timeframe: the stored one when it was trained at this margin. */
+  neuralFor(tf: Timeframe, margin: number): NeuralModel | null {
+    const n = this.neural(tf);
+    return n && Math.abs(n.margin - margin) < 1e-9 ? n : null;
+  }
+
+  /**
+   * Stores one timeframe's network from the weekly job ({ timeframe, margin, trainedAt, blend, metrics, model }).
+   * One timeframe per call keeps each upload small. Nothing is stored when any part is wrong or it misses the gate.
+   */
+  applyNeural(raw: unknown, margin: number, now: number): { ok: true; applied: Timeframe[] } | { ok: false; status: number; errors: string[] } {
+    const body = typeof raw === 'object' && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
+    if (!body) return { ok: false, status: 400, errors: ['body must be a JSON object (or it was over 256 KB)'] };
+    if (typeof body.margin !== 'number' || Math.abs(body.margin - margin) > 1e-9) {
+      return { ok: false, status: 409, errors: [`trained at margin ${String(body.margin)}, but the bot now uses ${margin}: run the job again`] };
+    }
+    const tf = body.timeframe;
+    if (!isTimeframe(tf)) return { ok: false, status: 400, errors: ['timeframe must be one of ' + TIMEFRAMES.join(', ')] };
+    const at = body.trainedAt;
+    if (typeof at !== 'number' || !Number.isFinite(at) || at > now + 3_600_000 || at < now - 7 * DAY_MS) return { ok: false, status: 422, errors: ['trainedAt must be epoch ms within the last 7 days'] };
+    const n = parseNeural(body);
+    if (!n.ok) return { ok: false, status: 422, errors: n.errors.map(e => `${tf}: ${e}`) };
+    this.db.setNeural(tf, JSON.stringify(n.value));
+    this.neuralCache.set(tf, n.value);
+    const { model: _weights, ...summary } = n.value;
+    this.setNeuralIndex({ ...this.neuralIndex(), [tf]: summary });
+    this.print(`forecast network stored for ${tf} (blend ${n.value.blend}, gain ${(n.value.metrics.gain * 100).toFixed(1)}%)`);
+    return { ok: true, applied: [tf] };
+  }
+
+  /** Removes the network of one timeframe, or of all of them (that timeframe goes back to the plain forecast). */
+  resetNeural(tf: Timeframe | null): void {
+    const index = { ...this.neuralIndex() };
+    for (const t of tf ? [tf] : TIMEFRAMES) {
+      this.db.setNeural(t, null);
+      this.neuralCache.set(t, null);
+      delete index[t];
+    }
+    this.setNeuralIndex(index);
+  }
+
+  private neuralIndex(): Partial<Record<Timeframe, Omit<NeuralModel, 'model'>>> {
+    if (!this.neuralIndexCache) {
+      const raw = safeJson<Record<string, Omit<NeuralModel, 'model'>>>(this.db.neuralIndex()) ?? {};
+      const out: Partial<Record<Timeframe, Omit<NeuralModel, 'model'>>> = {};
+      for (const [tf, v] of Object.entries(raw)) if (isTimeframe(tf) && typeof v === 'object' && v !== null) out[tf] = v;
+      this.neuralIndexCache = out;
+    }
+    return this.neuralIndexCache;
+  }
+
+  private setNeuralIndex(index: Partial<Record<Timeframe, Omit<NeuralModel, 'model'>>>): void {
+    this.db.setNeuralIndex(Object.keys(index).length ? JSON.stringify(index) : null);
+    this.neuralIndexCache = index;
+  }
+
+  /** Every timeframe's network for the control panel. */
+  neuralStatus(margin: number): NeuralStatus[] {
+    const index = this.neuralIndex();
+    return TIMEFRAMES.map(tf => {
+      const n = index[tf];
+      const ok = !!n && typeof n.margin === 'number';
+      return { timeframe: tf, trained: ok, active: ok && Math.abs(n!.margin - margin) < 1e-9, trainedAt: n?.trainedAt ?? null, blend: n?.blend ?? null, metrics: n?.metrics ?? null };
     });
   }
 

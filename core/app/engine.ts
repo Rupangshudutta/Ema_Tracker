@@ -26,7 +26,7 @@ import { deliver } from './outbox.ts';
 import { applyUniverse, editCoin, qualifies } from './watchlist.ts';
 import { ForecastDb } from '../forecast/db.ts';
 import type { ChopInfo } from '../forecast/render.ts';
-import { chopInfo, ForecastService, modelKey, type ModelDetail, type ModelStatus, type TuningStatus } from '../forecast/service.ts';
+import { chopInfo, ForecastService, modelKey, type ModelDetail, type ModelStatus, type NeuralStatus, type TuningStatus } from '../forecast/service.ts';
 import type { SqlUsage } from '../store/sql.ts';
 
 export type RuntimeName = 'Cloudflare' | 'Docker';
@@ -1302,7 +1302,7 @@ export class Engine {
   }
 
   /** For the Forecast models control panel. */
-  forecastPanel(): { settings: UserSettings['forecast']; models: ModelStatus[]; tuning: TuningStatus[]; now: number; usage: SqlUsage | null; paused: boolean; limits: { written: number; read: number } } {
+  forecastPanel(): { settings: UserSettings['forecast']; models: ModelStatus[]; tuning: TuningStatus[]; neural: NeuralStatus[]; now: number; usage: SqlUsage | null; paused: boolean; limits: { written: number; read: number } } {
     const s = this.store.settings();
     const now = this.now();
     const paused = this.forecastPaused(now);
@@ -1310,6 +1310,7 @@ export class Engine {
       settings: s.forecast,
       models: this.forecast.status(this.watchedTimeframes(), s, now, !paused),
       tuning: this.forecast.tuningStatus(s.signal.marginPct),
+      neural: this.forecast.neuralStatus(s.signal.marginPct),
       now,
       usage: this.store.sql.usage?.(now) ?? null,
       paused,
@@ -1369,6 +1370,19 @@ export class Engine {
   resetForecastTuning(tf: Timeframe | null, actor: string): void {
     this.forecast.resetTuning(tf);
     this.print(`forecast tuning reset for ${tf ?? 'all timeframes'} by ${actor}`);
+  }
+
+  /** A network upload from the weekly job (PUT /api/forecast/neural). */
+  applyForecastNeural(body: unknown): ReturnType<ForecastService['applyNeural']> {
+    const r = this.forecast.applyNeural(body, this.store.settings().signal.marginPct, this.now());
+    if (!r.ok) this.print(`forecast network refused (${r.status}): ${r.errors.join('; ')}`);
+    return r;
+  }
+
+  /** Control panel: removes the network of one timeframe (or all), which goes back to the plain forecast. */
+  resetForecastNeural(tf: Timeframe | null, actor: string): void {
+    this.forecast.resetNeural(tf);
+    this.print(`forecast network removed for ${tf ?? 'all timeframes'} by ${actor}`);
   }
 
   /** One model's detail view in the control panel; null when there is no such model. */
