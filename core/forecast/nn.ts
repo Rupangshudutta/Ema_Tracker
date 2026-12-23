@@ -338,3 +338,80 @@ export function trainModel(scaler: InputScaler, train: readonly Example[], valid
   for (let s = 1; s <= seeds; s++) nets.push(trainNet(train, valid, { ...options, seed: (options.seed ?? 0) * 100 + s }).net);
   return { version: 1, scaler, nets };
 }
+
+// ------------------------------------------------------------------------------------------------- storage
+
+/** Largest weight an uploaded model may hold: anything bigger means training went wrong. */
+const MAX_ABS_WEIGHT = 1000;
+const MAX_NETS = 10;
+
+/**
+ * Checks a model from storage or an upload: version, input scaler and every layer's shape and numbers. The Worker
+ * runs only a model that passes, so a bad upload can never break a forecast.
+ */
+export function checkNnModel(raw: unknown): { ok: true; value: NnModel } | { ok: false; errors: string[] } {
+  const errors: string[] = [];
+  const r = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : null;
+  if (!r) return { ok: false, errors: ['model must be an object'] };
+  if (r.version !== 1) errors.push('model.version must be 1');
+  const finiteList = (v: unknown, n: number, positive = false): v is number[] =>
+    Array.isArray(v) && v.length === n && v.every(x => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= 1e9 && (!positive || x > 0));
+  const sc = r.scaler as Record<string, unknown> | null | undefined;
+  if (typeof sc !== 'object' || sc === null || !finiteList(sc.median, NN_INPUTS) || !finiteList(sc.iqr, NN_INPUTS, true)) errors.push(`model.scaler needs median and iqr lists of ${NN_INPUTS} numbers (iqr above 0)`);
+  const sizes = [NN_INPUTS, ...NN_LAYERS, NN_OUTPUTS];
+  const nets = r.nets;
+  if (!Array.isArray(nets) || nets.length < 1 || nets.length > MAX_NETS) errors.push(`model.nets must hold 1 to ${MAX_NETS} nets`);
+  else {
+    nets.forEach((net, i) => {
+      const layers = (net as { layers?: unknown } | null)?.layers;
+      if (!Array.isArray(layers) || layers.length !== sizes.length - 1) {
+        errors.push(`model.nets[${i}] must have ${sizes.length - 1} layers`);
+        return;
+      }
+      layers.forEach((L, l) => {
+        const x = L as Record<string, unknown> | null;
+        const rows = sizes[l + 1]!;
+        const cols = sizes[l]!;
+        const okW = x !== null && Array.isArray(x.w) && x.w.length === rows * cols && x.w.every(v => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= MAX_ABS_WEIGHT);
+        const okB = x !== null && Array.isArray(x.b) && x.b.length === rows && x.b.every(v => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= MAX_ABS_WEIGHT);
+        if (!x || x.rows !== rows || x.cols !== cols || !okW || !okB) errors.push(`model.nets[${i}].layers[${l}] must be ${rows}x${cols} finite weights within +-${MAX_ABS_WEIGHT}`);
+      });
+    });
+  }
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, value: raw as NnModel };
+}
+
+/** The model with every number kept to `digits` significant digits, so an upload stays small (about 80 KB). */
+export function roundModel(model: NnModel, digits = 5): NnModel {
+  const round = (v: number): number => (v === 0 ? 0 : Number(v.toPrecision(digits)));
+  return {
+    version: 1,
+    scaler: { median: model.scaler.median.map(round), iqr: model.scaler.iqr.map(v => Math.max(round(v), Number.MIN_VALUE)) },
+    nets: model.nets.map(n => ({ layers: n.layers.map(L => ({ rows: L.rows, cols: L.cols, w: L.w.map(round), b: L.b.map(round) })) }))
+  };
+}
+
+// ------------------------------------------------------------------------------------------------- use
+
+const mix = (a: Range, b: Range, g: number): Range => ({ p25: a.p25 + g * (b.p25 - a.p25), p50: a.p50 + g * (b.p50 - a.p50), p75: a.p75 + g * (b.p75 - a.p75) });
+
+/**
+ * The nearest-neighbour forecast with the network's correction mixed in: `blend` 0 keeps the forecast as it is, 1
+ * uses the network's max run, window close and chances. Every other part (window max, how long the move lasts, the
+ * first dip, the neighbour counts) stays the nearest-neighbour model's. The experiment scores the same mix, so what
+ * runs in the bot is what passed the test. Null when the cross has no usable ATR (the network works in ATR units).
+ */
+export function correctForecast(model: NnModel, blend: number, knn: Forecast, f: Features, timeframe: Timeframe, direction: Direction): Forecast | null {
+  if (!(f.atr_pct > 0) || !(blend > 0)) return null;
+  const p = predictNn(model, scaleInputs(model.scaler, rawInputs(f, timeframe, direction, knn)), f.atr_pct);
+  const g = Math.min(1, blend);
+  const maxRun = mix(knn.maxRun, p.maxRun, g);
+  return {
+    ...knn,
+    maxRun: { p25: Math.max(0, maxRun.p25), p50: Math.max(0, maxRun.p50), p75: Math.max(0, maxRun.p75) },
+    windowClose: mix(knn.windowClose, p.windowClose, g),
+    reach1: knn.reach1 + g * (p.reach1 - knn.reach1),
+    reach2: knn.reach2 + g * (p.reach2 - knn.reach2)
+  };
+}
