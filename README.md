@@ -136,17 +136,20 @@ To switch it on, make one key and save it twice (until then the job only says th
 Without the Worker secret the two tuner endpoints answer 404; nothing else changes. The Docker spare keeps the default
 settings.
 
-**Neural network experiment** (phase 2 of the neural network plan): every Monday at 04:00 IST, after the tuning run, a
+**Neural network** (phases 2 to 4 of the neural network plan): every Monday at 04:00 IST, after the tuning run, a
 second GitHub Actions job (`.github/workflows/nn-experiment.yml`) downloads the same crosses and checks whether a small
 network on top of the forecast (`core/forecast/nn.ts`: 16 features, timeframe, side and the forecast itself in, a
 corrected max run, window close and +1%/+2% chances out) beats the forecast on the newest 3 calendar months. Each
 month the network trains only on crosses whose runs had finished before that month, picks how much of its correction
 to use on the newest 15% of that history, and is then scored next to the forecast the bot would have sent. A timeframe
 passes only if the network is 3% or more better in each of the 3 months, on 300 or more crosses, with the band holding
-40 to 60% of actual runs. The job only reports: its verdict is in the run's summary. It uploads nothing and the bot
-does not use the network. Building it into the bot (phase 3, a Forecast models panel switch that is off by default)
-only makes sense for a timeframe that passes. By hand: `FORECAST_API_KEY=... node scripts/nn-experiment.ts`, or
-`--input=crosses.json` for a download saved by the tuner.
+40 to 60% of actual runs. For each timeframe that passes, the job then trains the network on every finished cross and
+uploads it (`PUT /api/forecast/neural`, one timeframe per call, about 80 KB); the Worker checks its shape and the same
+gate again before storing it. The bot uses it only while **Neural network** is on in the Forecast models panel (off by
+default); timeframes without a network keep the plain forecast, and the panel's Neural network section has a Remove
+button per timeframe. Run by hand from the Actions tab (Neural network experiment, untick "Upload" to only test), or
+`FORECAST_API_KEY=... node scripts/nn-experiment.ts` (add `--apply` to upload, `--input=crosses.json` for a download
+saved by the tuner).
 
 How it all fits together, with diagrams: [Prediction system: architecture](#prediction-system-architecture). Code in `core/forecast`; requirements in issue #4; every setting in [docs/SETTINGS_REFERENCE.md](docs/SETTINGS_REFERENCE.md).
 

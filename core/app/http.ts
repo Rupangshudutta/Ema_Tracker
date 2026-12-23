@@ -9,6 +9,7 @@
 //   POST /api/forecast           forecast settings, fixed windows, one model on or off, tuned settings back to default
 //   GET  /api/forecast/export    finished crosses for the weekly tuner, one page per call (key FORECAST_API_KEY)
 //   PUT  /api/forecast/tuning    tuned model settings from the weekly tuner (key FORECAST_API_KEY)
+//   PUT  /api/forecast/neural    one timeframe's neural network from the weekly job (key FORECAST_API_KEY)
 //   GET  /open/delta/<SYMBOL>    302 to Delta's app link (links in alerts sent while the old open-in-app page existed)
 //   POST /api/sync/heartbeat     Docker spare checks in (Cloudflare only; key derived from the bot token)
 //   GET  /api/sync/state         settings and watchlist for the Docker spare
@@ -54,7 +55,7 @@ export async function handleHttp(request: Request, engine: Engine): Promise<Resp
     if (path === '/forecast-app' && method === 'GET') return new Response(FORECAST_APP_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'content-security-policy': FORECAST_APP_CSP, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' } });
     if (path === '/forecast-app.js' && method === 'GET') return new Response(FORECAST_APP_JS, { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff' } });
     if (path === '/api/forecast' && (method === 'GET' || method === 'POST')) return await forecastApi(request, engine);
-    if ((path === '/api/forecast/export' && method === 'GET') || (path === '/api/forecast/tuning' && method === 'PUT')) return await tunerApi(request, engine, path);
+    if ((path === '/api/forecast/export' && method === 'GET') || ((path === '/api/forecast/tuning' || path === '/api/forecast/neural') && method === 'PUT')) return await tunerApi(request, engine, path);
     if (path.startsWith('/open/delta/') && method === 'GET') {
       // Alerts sent while the open-in-app page existed (commit d14347d) link here; send them on to Delta's app link.
       const symbol = path.slice('/open/delta/'.length);
@@ -174,9 +175,14 @@ async function forecastApi(request: Request, engine: Engine): Promise<Response> 
     engine.resetForecastTuning(body.timeframe ?? null, actor);
     return view();
   }
+  if (body?.action === 'neural-reset') {
+    if (body.timeframe !== undefined && (typeof body.timeframe !== 'string' || !isTimeframe(body.timeframe))) return json({ error: 'Bad request' }, 400);
+    engine.resetForecastNeural(body.timeframe ?? null, actor);
+    return view();
+  }
   if (body?.action === 'settings') {
     const patch: Partial<UserSettings['forecast']> = {};
-    for (const k of ['enabled', 'hideChoppy', 'realtime'] as const) {
+    for (const k of ['enabled', 'hideChoppy', 'realtime', 'neural'] as const) {
       if (body[k] === undefined) continue;
       if (typeof body[k] !== 'boolean') return json({ error: `${k} must be true or false` }, 400);
       patch[k] = body[k] as boolean;
@@ -209,7 +215,8 @@ async function tunerApi(request: Request, engine: Engine, path: string): Promise
     if (after.length > 200 || !Number.isFinite(limit)) return json({ error: 'Bad request' }, 400);
     return json(engine.forecastExport(after, limit));
   }
-  const r = engine.applyForecastTuning(await readJson(request));
+  const body = await readJson(request);
+  const r = path === '/api/forecast/neural' ? engine.applyForecastNeural(body) : engine.applyForecastTuning(body);
   return r.ok ? json(r) : json({ error: r.errors.join('; ') }, r.status);
 }
 

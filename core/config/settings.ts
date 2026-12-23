@@ -145,12 +145,17 @@ export interface ForecastSettings {
   windowBars: Partial<Record<Timeframe, number>>;
   /** Models switched off in the control panel, as "SYMBOL|timeframe". */
   disabled: string[];
+  /**
+   * Use the neural network on top of the forecast where the weekly job uploaded one that passed its test (off by
+   * default; timeframes without one keep the plain forecast).
+   */
+  neural: boolean;
 }
 
 /** Longest fixed window the control panel accepts, in bars. */
 export const MAX_FORECAST_WINDOW_BARS = 300;
 
-export const DEFAULT_FORECAST_SETTINGS: ForecastSettings = { enabled: false, hideChoppy: false, realtime: false, windowBars: {}, disabled: [] };
+export const DEFAULT_FORECAST_SETTINGS: ForecastSettings = { enabled: false, hideChoppy: false, realtime: false, windowBars: {}, disabled: [], neural: false };
 
 export const DEFAULT_USER_SETTINGS: UserSettings = {
   coins: { volumeThresholdUsd: 10e6, defaultTimeframes: ['15m'], removal: 'manual', autoAdd: true },
@@ -161,7 +166,7 @@ export const DEFAULT_USER_SETTINGS: UserSettings = {
   forecast: DEFAULT_FORECAST_SETTINGS
 };
 
-const isDefaultForecast = (f: ForecastSettings): boolean => !f.enabled && !f.hideChoppy && !f.realtime && !Object.keys(f.windowBars).length && !f.disabled.length;
+const isDefaultForecast = (f: ForecastSettings): boolean => !f.enabled && !f.hideChoppy && !f.realtime && !f.neural && !Object.keys(f.windowBars).length && !f.disabled.length;
 
 /**
  * Settings as written to the database and sent to the other runtime. coins.removal is left out while it is 'manual'
@@ -175,6 +180,10 @@ export function storedSettings(s: UserSettings): Record<string, unknown> {
   if (s.coins.removal === 'manual') delete coins.removal;
   if (s.coins.autoAdd) delete coins.autoAdd;
   const out: Record<string, unknown> = { ...s, coins };
+  // forecast.neural (2026-12-23) likewise: left out while it is off.
+  const forecast: Partial<ForecastSettings> = { ...s.forecast };
+  if (!s.forecast.neural) delete forecast.neural;
+  out.forecast = forecast;
   if (isDefaultForecast(s.forecast)) delete out.forecast;
   return out;
 }
@@ -211,7 +220,7 @@ export function validateUserSettings(input: unknown): ValidationResult<UserSetti
     realtime: ['cancelNotes'],
     delivery: ['pausedUntil'],
     monitoring: ['dailyReportTime', 'timeZone'],
-    forecast: ['enabled', 'hideChoppy', 'realtime', 'windowBars', 'disabled']
+    forecast: ['enabled', 'hideChoppy', 'realtime', 'windowBars', 'disabled', 'neural']
   };
   for (const key of Object.keys(input)) if (!Object.hasOwn(known, key)) errors.push(`unknown group: ${key}`);
   const group = (name: keyof UserSettings): Record<string, unknown> => {
@@ -265,7 +274,7 @@ export function validateUserSettings(input: unknown): ValidationResult<UserSetti
   if (typeof autoAdd !== 'boolean') errors.push('coins.autoAdd must be true or false');
 
   const fd = d.forecast;
-  const fBool = (name: 'enabled' | 'hideChoppy' | 'realtime'): boolean => {
+  const fBool = (name: 'enabled' | 'hideChoppy' | 'realtime' | 'neural'): boolean => {
     const v = forecast[name] ?? fd[name];
     if (typeof v !== 'boolean') errors.push(`forecast.${name} must be true or false`);
     return v === true;
@@ -273,6 +282,7 @@ export function validateUserSettings(input: unknown): ValidationResult<UserSetti
   const enabled = fBool('enabled');
   const hideChoppy = fBool('hideChoppy');
   const realtimeForecast = fBool('realtime');
+  const neural = fBool('neural');
   const windowBars: Partial<Record<Timeframe, number>> = {};
   const wb = forecast.windowBars ?? {};
   if (!isRecord(wb)) errors.push('forecast.windowBars must be an object');
@@ -298,7 +308,7 @@ export function validateUserSettings(input: unknown): ValidationResult<UserSetti
       realtime: { cancelNotes: cancelNotes as boolean },
       delivery: { pausedUntil: pausedUntil as number | null },
       monitoring: { dailyReportTime: reportTime as string, timeZone: tz as string },
-      forecast: { enabled, hideChoppy, realtime: realtimeForecast, windowBars, disabled: [...new Set(disabled as string[])].sort() }
+      forecast: { enabled, hideChoppy, realtime: realtimeForecast, windowBars, disabled: [...new Set(disabled as string[])].sort(), neural }
     }
   };
 }

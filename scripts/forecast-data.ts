@@ -11,6 +11,17 @@ const PAGE = 500;
 export const arg = (name: string): string | undefined => process.argv.find(a => a.startsWith(`--${name}=`))?.slice(name.length + 3);
 export const flag = (name: string): boolean => process.argv.includes(`--${name}`);
 
+/**
+ * The Worker to talk to: --base-url, then FORECAST_BASE_URL, then the default. An empty value counts as unset,
+ * because GitHub Actions passes an unset repository variable as an empty string.
+ */
+export function baseUrlFromArgs(): string {
+  const pick = [arg('base-url'), process.env.FORECAST_BASE_URL].map(v => v?.trim() ?? '').find(v => v !== '') ?? DEFAULT_BASE_URL;
+  const url = pick.replace(/\/+$/, '');
+  if (!/^https:\/\/[^/\s]+/.test(url)) fail('the base URL must start with https://');
+  return url;
+}
+
 export function fail(message: string): never {
   console.error(`${process.argv[1]?.split('/').pop()?.replace(/\.ts$/, '') ?? 'script'}: ${message}`);
   process.exit(1);
