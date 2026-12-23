@@ -104,10 +104,9 @@ export function higherBars(candles: readonly Candle[], lowerMs: number, higherMs
  * The sideways box at the newest candle of `candles` (closed, contiguous, ascending; the newest is the cross candle),
  * or null when the market is not inside a mother candle's range.
  */
-export function sidewaysBox(candles: readonly Candle[], tf: Timeframe, rules: BoxRules = BOX_RULES): SidewaysBox | null {
+export function sidewaysBox(candles: readonly Candle[], tf: Timeframe, rules: BoxRules = BOX_RULES, higher: { label: string; ms: number } = BOX_TIMEFRAME[tf]): SidewaysBox | null {
   if (candles.length < 30) return null;
   const lowerMs = TIMEFRAME_MS[tf];
-  const higher = BOX_TIMEFRAME[tf];
   const per = Math.round(higher.ms / lowerMs);
   const { bars, forming } = higherBars(candles, lowerMs, higher.ms);
   if (!bars.length) return null;

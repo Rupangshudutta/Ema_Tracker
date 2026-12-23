@@ -4,7 +4,7 @@
 //   - every minute, in the calls left over, it loads history, replays old crosses, measures finished runs, scores
 //     forecasts and tests each model (step)
 // Everything is stored in the fc_* tables, so a restart carries on where it stopped.
-import { isTimeframe, TIMEFRAME_MS, TIMEFRAMES, type Timeframe, type UserSettings } from '../config/settings.ts';
+import { isTimeframe, SYSTEM, TIMEFRAME_MS, TIMEFRAMES, type Timeframe, type UserSettings } from '../config/settings.ts';
 import type { Candle } from '../domain/candles.ts';
 import type { Direction, EmaPair } from '../domain/signal.ts';
 import type { DeltaClient } from '../exchange/delta.ts';
@@ -12,8 +12,9 @@ import { checkModelConfig, DEFAULT_MODEL, FEATURE_WARMUP_BARS, FORECAST_RULES, m
 import { buildEvents } from './dataset.ts';
 import { eventId, ForecastDb, readyAfterBars, type SeriesRow, type StoredEvent, type StoredLabels } from './db.ts';
 import { confidenceOf, emptySums, evaluateSlice, rangeLoss, summarise, testStart, type Confidence, type WalkForwardResult, type WalkForwardSums } from './evaluate.ts';
-import { contiguousSegments, labelCross, replayCrosses } from './events.ts';
-import { featuresAt, isChoppy, seriesIndicators } from './features.ts';
+import { contiguousSegments, labelCross, replayCrosses, runMfe } from './events.ts';
+import { sidewaysBox } from './chop.ts';
+import { featuresAt, seriesIndicators } from './features.ts';
 import { adx, choppiness } from './indicators.ts';
 import { forecast, type Forecast, type LabeledEvent, type Range } from './model.ts';
 import { csvRow, renderForecast, type ChopInfo } from './render.ts';
@@ -167,17 +168,18 @@ export interface StepReport {
 
 /**
  * Choppy-market reading at the newest closed candle, for the alert label. It runs in the alert's own run, so it
- * computes only what the label needs (Choppiness, ADX and the crosses of the last 50 candles), nothing else.
+ * computes only what the label needs: the sideways box (core/forecast/chop.ts, which decides the label) and, as
+ * information, Choppiness, ADX and the crosses of the last 50 candles.
  */
-export function chopInfo(candles: readonly Candle[], pair: EmaPair, marginPct: number): ChopInfo | null {
+export function chopInfo(candles: readonly Candle[], tf: Timeframe, pair: EmaPair, marginPct: number): ChopInfo | null {
   if (candles.length < 60) return null;
-  const tail = candles.slice(-150);
+  const tail = candles.slice(-SYSTEM.signal.candleHistory);
   const i = tail.length - 1;
   const chop = choppiness(tail, 14)[i]!;
   const adxNow = adx(tail, 14).adx[i]!;
-  if (!Number.isFinite(chop) && !Number.isFinite(adxNow)) return null;
   const crosses = replayCrosses(tail, pair, marginPct).filter(c => c.index > i - 50 && c.index < i).length;
-  return { choppy: isChoppy({ chop_14: chop, crosses_50: crosses, adx_14: adxNow }), chop, adx: adxNow, crosses50: crosses };
+  const box = sidewaysBox(tail, tf);
+  return { choppy: box !== null, box, chop, adx: adxNow, crosses50: crosses };
 }
 
 const parseEval = (json: string | null): EvalState | null => {
@@ -321,7 +323,7 @@ export class ForecastService {
         marginPct,
         source: 'live',
         hidden: c.hidden,
-        choppy: chop?.choppy ?? isChoppy(f),
+        choppy: chop?.choppy ?? false,
         status: 'open',
         readyAt: c.candleStart + readyAfterBars(FORECAST_RULES[tf].capBars, FORECAST_RULES[tf].windowBars) * TIMEFRAME_MS[tf]
       },
@@ -336,10 +338,26 @@ export class ForecastService {
     const i = seg.length - 1;
     if (i < FEATURE_WARMUP_BARS || seg[i]!.start !== candleStart) return null;
     const crosses = replayCrosses(seg, this.pair, marginPct);
+    return featuresAt(seriesIndicators(seg), i, direction, { crossIndices: crosses.map(c => c.index), prevRunMfe: this.prevRunMfe(symbol, tf, seg, crosses, candleStart, marginPct), btcRet20: this.btcRet20(tf, candleStart) });
+  }
+
+  /**
+   * The previous cross's max run as it stood at this cross, exactly as buildEvents() computes it in replay (from
+   * candles, so it does not wait for that run's labels, which come only after its fixed window). The previous cross
+   * is found in the loaded candles, else from the stored events (an older one; its run then reached its cap).
+   */
+  private prevRunMfe(symbol: string, tf: Timeframe, seg: readonly Candle[], crosses: readonly { index: number; direction: Direction }[], candleStart: number, marginPct: number): number {
+    const i = seg.length - 1;
+    const cap = FORECAST_RULES[tf].capBars;
+    const inSeg = crosses.filter(c => c.index < i).at(-1);
+    if (inSeg) return runMfe(seg, inSeg.index, inSeg.direction, Math.min(i, inSeg.index + cap));
     const prev = this.db.previousEvent(symbol, tf, candleStart, marginPct);
+    if (!prev) return Number.NaN;
     const interval = TIMEFRAME_MS[tf];
-    const prevRunMfe = prev?.labels && prev.candleStart + prev.labels.runBars * interval <= candleStart ? prev.labels.mfePct : Number.NaN;
-    return featuresAt(seriesIndicators(seg), i, direction, { crossIndices: crosses.map(c => c.index), prevRunMfe, btcRet20: this.btcRet20(tf, candleStart) });
+    const end = Math.min(candleStart, prev.candleStart + cap * interval);
+    const run = contiguousSegments(this.db.candles(symbol, tf, prev.candleStart, end), interval)[0] ?? [];
+    if (run[0]?.start !== prev.candleStart || run.at(-1)!.start !== end) return Number.NaN;
+    return runMfe(run, 0, prev.direction, run.length - 1);
   }
 
   /** BTC move over the last 20 bars at `start` (closes up to two bars stale are accepted for live crosses). */
@@ -685,7 +703,7 @@ export class ForecastService {
         const labels: StoredLabels | null = e.labels ? { ...e.labels, windowBars } : null;
         const id = eventId(e.symbol, e.timeframe, e.candleStart, e.direction);
         const readyAt = e.candleStart + readyAfterBars(rules.capBars, windowBars) * interval;
-        if (!this.db.insertEvent({ ...e, labels, id, marginPct: margin, source: 'replay', hidden: false, choppy: isChoppy(e.features), status: labels ? 'done' : 'open', readyAt }, now) && labels) {
+        if (!this.db.insertEvent({ ...e, labels, id, marginPct: margin, source: 'replay', hidden: false, choppy: e.choppy ?? false, status: labels ? 'done' : 'open', readyAt }, now) && labels) {
           this.db.updateWindowLabels(id, labels);
         }
       }

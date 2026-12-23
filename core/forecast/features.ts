@@ -3,7 +3,7 @@
 // Values are signed or mirrored by the cross direction, so "bigger" always means "better for this cross".
 import type { Candle } from '../domain/candles.ts';
 import type { Direction } from '../domain/signal.ts';
-import { CHOP_RULES, FEATURE_NAMES, type Features } from './config.ts';
+import { FEATURE_NAMES, type Features } from './config.ts';
 import { adx, atr, bollingerWidthPct, choppiness, efficiencyRatio, emaAligned, percentRank, rsi } from './indicators.ts';
 
 export interface SeriesIndicators {
@@ -119,11 +119,6 @@ export function featuresAt(ind: SeriesIndicators, i: number, direction: Directio
     vol_rel_20: vol > 0 ? c.volume / vol : Number.NaN,
     btc_ret_20: d * ctx.btcRet20
   };
-}
-
-/** True when the market at this cross looks sideways (default rules until a coin learns its own cut-off). */
-export function isChoppy(f: Pick<Features, 'chop_14' | 'crosses_50' | 'adx_14'>, rules: { chopAbove: number; crossesAtLeast: number; adxBelow: number } = CHOP_RULES): boolean {
-  return f.chop_14 > rules.chopAbove || f.crosses_50 >= rules.crossesAtLeast || f.adx_14 < rules.adxBelow;
 }
 
 /** Features as a plain list in FEATURE_NAMES order (for storage). */

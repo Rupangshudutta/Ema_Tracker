@@ -1065,7 +1065,7 @@ export class Engine {
     const rt = prior ? (latest?.rt ?? null) : null;
     // Choppy market (owner-approved change, 2026-12-22): the alert gets a label line, and with Hide choppy alerts on it
     // is not sent at all. Hidden crosses are still recorded for the forecast.
-    const chop = safeChop(check.candles, margin);
+    const chop = safeChop(check.candles, tf, margin);
     const closeCrosses: { candleStart: number; direction: 'up' | 'down'; close: number; hidden: boolean }[] = [];
     for (const c of res.crosses) {
       const outcome = closeOutcome(c.candleStart, rt, c);
@@ -1670,9 +1670,9 @@ export class Engine {
 
 /** EMA 9/15 gap at one candle of a closed series (for the NOT CONFIRMED message after a catch-up). */
 /** Choppy reading for the alert label; a failure here must never stop an alert, so it just gives no label. */
-function safeChop(candles: readonly Candle[], marginPct: number): ChopInfo | null {
+function safeChop(candles: readonly Candle[], tf: Timeframe, marginPct: number): ChopInfo | null {
   try {
-    return chopInfo(candles, PAIR, marginPct);
+    return chopInfo(candles, tf, PAIR, marginPct);
   } catch {
     return null;
   }

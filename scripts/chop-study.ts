@@ -33,8 +33,43 @@ interface Row {
   runBars: number;
 }
 
-const variants: Record<string, BoxRules> = {};
-for (const big of [1, 1.5, 2]) for (const inside of [1, 2, 3]) for (const tol of [0, 0.1]) variants[`box big>=${big} inside>=${inside} wick${tol}`] = { ...BOX_RULES, bigAtLeast: big, minInside: inside, wickTolerance: tol };
+// Higher timeframes tried as the box for each alert timeframe (150 lower candles must hold a few of them).
+const DAY = 86_400_000;
+const BOX_CHOICES: Record<Timeframe, { label: string; ms: number }[]> = {
+  '1m': [{ label: '5m', ms: TIMEFRAME_MS['5m'] }, { label: '15m', ms: TIMEFRAME_MS['15m'] }],
+  '3m': [{ label: '15m', ms: TIMEFRAME_MS['15m'] }, { label: '1h', ms: TIMEFRAME_MS['1h'] }],
+  '5m': [{ label: '15m', ms: TIMEFRAME_MS['15m'] }, { label: '1h', ms: TIMEFRAME_MS['1h'] }],
+  '15m': [{ label: '1h', ms: TIMEFRAME_MS['1h'] }, { label: '4h', ms: TIMEFRAME_MS['4h'] }],
+  '30m': [{ label: '1h', ms: TIMEFRAME_MS['1h'] }, { label: '4h', ms: TIMEFRAME_MS['4h'] }],
+  '1h': [{ label: '4h', ms: TIMEFRAME_MS['4h'] }, { label: '1d', ms: DAY }],
+  '4h': [{ label: '1d', ms: DAY }]
+};
+const variants = (tf: Timeframe): Record<string, { rules: BoxRules; higher: { label: string; ms: number } }> => {
+  const out: Record<string, { rules: BoxRules; higher: { label: string; ms: number } }> = {};
+  for (const higher of BOX_CHOICES[tf]) {
+    for (const big of [1.5, 2]) for (const inside of [1, 2]) for (const tol of [0, 0.1]) {
+      out[`box ${higher.label} big>=${big} inside>=${inside} wick${tol}`] = { rules: { ...BOX_RULES, bigAtLeast: big, minInside: inside, wickTolerance: tol }, higher };
+    }
+  }
+  return out;
+};
+
+/** Mann-Whitney z of flagged vs the rest (negative = flagged crosses ran less far); |z| above 2 is unlikely to be luck. */
+function mannWhitneyZ(a: readonly number[], b: readonly number[]): number {
+  const all = [...a.map(v => ({ v, g: 0 })), ...b.map(v => ({ v, g: 1 }))].filter(x => Number.isFinite(x.v)).sort((x, y) => x.v - y.v);
+  const n1 = all.filter(x => x.g === 0).length;
+  const n2 = all.length - n1;
+  if (!n1 || !n2) return Number.NaN;
+  let rankSum = 0;
+  for (let i = 0; i < all.length; ) {
+    let j = i;
+    while (j + 1 < all.length && all[j + 1]!.v === all[i]!.v) j++;
+    for (let k = i; k <= j; k++) if (all[k]!.g === 0) rankSum += (i + j) / 2 + 1;
+    i = j + 1;
+  }
+  const u = rankSum - (n1 * (n1 + 1)) / 2;
+  return (u - (n1 * n2) / 2) / Math.sqrt((n1 * n2 * (n1 + n2 + 1)) / 12);
+}
 
 const client = new DeltaClient((url, init) => fetch(url, init));
 const tk = await client.tickers();
@@ -73,29 +108,31 @@ for (const tf of timeframes) {
         const labels = labelCross(seg, c, next, rules);
         if (!labels) continue;
         const tail = seg.slice(Math.max(0, c.index - TAIL + 1), c.index + 1);
-        const old = chopInfo(tail, pair, margin);
+        const old = chopInfo(tail, tf, pair, margin);
         const atrPct = (atr14[c.index]! / seg[c.index]!.close) * 100;
+        const oldAny = (old?.chop ?? 0) > 61.8 || (old?.adx ?? 100) < 20 || (old?.crosses50 ?? 0) >= 4;
         const flags: Record<string, boolean> = {
-          'old: any of the three (live label)': old?.choppy ?? false,
+          'old: any of the three (label until now)': oldAny,
           'old: Choppiness > 61.8': (old?.chop ?? 0) > 61.8,
           'old: ADX < 20': (old?.adx ?? 100) < 20,
-          'old: 4+ crosses in 50': (old?.crosses50 ?? 0) >= 4
+          'old: 4+ crosses in 50': (old?.crosses50 ?? 0) >= 4,
+          'old without ADX (Choppiness > 61.8 or 4+ crosses)': (old?.chop ?? 0) > 61.8 || (old?.crosses50 ?? 0) >= 4
         };
-        for (const [name, r] of Object.entries(variants)) flags[name] = sidewaysBox(tail, tf, r) !== null;
+        for (const [name, v] of Object.entries(variants(tf))) flags[name] = sidewaysBox(tail, tf, v.rules, v.higher) !== null;
         rows.push({ flags, mfeAtr: labels.mfePct / atrPct, closeAtr: labels.windowClosePct / atrPct, runBars: labels.runBars });
       }
     }
   }
-  out.push(`## ${tf} (box on ${tf === '1m' ? '15m' : tf === '4h' ? '1d' : ['30m', '1h'].includes(tf) ? '4h' : '1h'}), ${DAYS[tf]} days, ${candlesTotal} candles, ${rows.length} crosses`, '');
-  out.push('| label | fires | flagged: median max run (ATR) | rest: median max run (ATR) | flagged: runs under 1 ATR | rest: under 1 ATR | flagged: median window close (ATR) | rest | flagged: median bars | rest |');
-  out.push('|---|---|---|---|---|---|---|---|---|---|');
+  out.push(`## ${tf}, ${DAYS[tf]} days, ${candlesTotal} candles, ${rows.length} crosses`, '');
+  out.push('| label | fires | flagged: median max run (ATR) | rest: median max run (ATR) | z (max run) | flagged: runs under 1 ATR | rest: under 1 ATR | flagged: median window close (ATR) | rest | flagged: median bars | rest |');
+  out.push('|---|---|---|---|---|---|---|---|---|---|---|');
   const names = rows.length ? Object.keys(rows[0]!.flags) : [];
   for (const name of names) {
     const on = rows.filter(r => r.flags[name]);
     const off = rows.filter(r => !r.flags[name]);
     const dud = (list: Row[]): number => list.filter(r => r.mfeAtr < 1).length;
     out.push(
-      `| ${name} | ${pc(on.length, rows.length)} (${on.length}) | ${f2(median(on.map(r => r.mfeAtr)))} | ${f2(median(off.map(r => r.mfeAtr)))} | ${pc(dud(on), on.length)} | ${pc(dud(off), off.length)} | ${f2(median(on.map(r => r.closeAtr)))} | ${f2(median(off.map(r => r.closeAtr)))} | ${median(on.map(r => r.runBars))} | ${median(off.map(r => r.runBars))} |`
+      `| ${name} | ${pc(on.length, rows.length)} (${on.length}) | ${f2(median(on.map(r => r.mfeAtr)))} | ${f2(median(off.map(r => r.mfeAtr)))} | ${f2(mannWhitneyZ(on.map(r => r.mfeAtr), off.map(r => r.mfeAtr)))} | ${pc(dud(on), on.length)} | ${pc(dud(off), off.length)} | ${f2(median(on.map(r => r.closeAtr)))} | ${f2(median(off.map(r => r.closeAtr)))} | ${median(on.map(r => r.runBars))} | ${median(off.map(r => r.runBars))} |`
     );
   }
   out.push('');
