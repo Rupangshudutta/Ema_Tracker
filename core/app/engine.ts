@@ -356,7 +356,9 @@ export class Engine {
   private rememberChop(key: string, chop: ChopInfo | null): void {
     const before = this.chop.get(key);
     this.chop.set(key, chop);
-    if (before === undefined || (before?.choppy ?? false) !== (chop?.choppy ?? false)) {
+    // Stored again when the label flips or its box changes (a restart must not bring back an older box).
+    const boxKey = (c: ChopInfo | null | undefined): string => (c?.choppy && c.box ? `${c.box.start}|${c.box.high}|${c.box.low}|${c.box.inside}` : '');
+    if (before === undefined || (before?.choppy ?? false) !== (chop?.choppy ?? false) || boxKey(before) !== boxKey(chop)) {
       if (chop?.choppy) this.store.setMeta(`chop:${key}`, JSON.stringify(chop));
       else this.store.deleteMeta(`chop:${key}`);
     }
@@ -368,6 +370,8 @@ export class Engine {
       let v: ChopInfo | null = null;
       try {
         v = raw ? (JSON.parse(raw) as ChopInfo) : null;
+        // A reading stored by the old three-test rule (no box) is not used: the next close stores a new one.
+        if (v && !('box' in v)) v = null;
       } catch {
         v = null;
       }
@@ -1065,9 +1069,12 @@ export class Engine {
     const rt = prior ? (latest?.rt ?? null) : null;
     // Choppy market (owner-approved change, 2026-12-22): the alert gets a label line, and with Hide choppy alerts on it
     // is not sent at all. Hidden crosses are still recorded for the forecast.
-    const chop = safeChop(check.candles, margin);
-    const closeCrosses: { candleStart: number; direction: 'up' | 'down'; close: number; hidden: boolean }[] = [];
+    const chop = safeChop(check.candles, tf, margin);
+    const closeCrosses: { candleStart: number; direction: 'up' | 'down'; close: number; hidden: boolean; chop: ChopInfo | null }[] = [];
+    const newestStart = check.candles[check.candles.length - 1]!.start;
     for (const c of res.crosses) {
+      // The sideways box depends on the cross candle's own close: an older cross in a catch-up is read at its candle.
+      const cChop = c.candleStart === newestStart ? chop : safeChop(check.candles.slice(0, check.candles.findIndex(k => k.start === c.candleStart) + 1), tf, margin);
       const outcome = closeOutcome(c.candleStart, rt, c);
       let earlier = rt !== null && rt.candleStart === c.candleStart && rt.alerted === c.direction;
       let realtimeShown = false;
@@ -1077,15 +1084,15 @@ export class Engine {
         realtimeShown = this.store.hasMessage(await alertId({ kind: 'realtime', symbol, timeframe: tf, candleStart: c.candleStart, direction: c.direction }));
         earlier = earlier && realtimeShown;
       }
-      const hide = s.forecast.hideChoppy && chop?.choppy === true && !realtimeShown;
-      closeCrosses.push({ candleStart: c.candleStart, direction: c.direction, close: c.close, hidden: hide });
+      const hide = s.forecast.hideChoppy && cChop?.choppy === true && !realtimeShown;
+      closeCrosses.push({ candleStart: c.candleStart, direction: c.direction, close: c.close, hidden: hide, chop: cChop });
       if (hide) {
         this.count('alerts_hidden_choppy');
         continue;
       }
       messages.push({
         id: await alertId({ kind: 'confirmed', symbol, timeframe: tf, candleStart: c.candleStart, direction: c.direction }),
-        payload: { type: 'confirmed', symbol, timeframe: tf, direction: c.direction, candleStart: c.candleStart, close: c.close, spreadPct: c.spreadPct, marginPct: margin, realtimeAt: earlier ? (latest?.rtAlertedAt ?? null) : null, realtimeCancelled: outcome === 'confirmed-after-cancel' && (!s.forecast.hideChoppy || realtimeShown), ctx, ...(chop?.choppy ? { chop } : {}) },
+        payload: { type: 'confirmed', symbol, timeframe: tf, direction: c.direction, candleStart: c.candleStart, close: c.close, spreadPct: c.spreadPct, marginPct: margin, realtimeAt: earlier ? (latest?.rtAlertedAt ?? null) : null, realtimeCancelled: outcome === 'confirmed-after-cancel' && (!s.forecast.hideChoppy || realtimeShown), ctx, ...(cChop?.choppy ? { chop: cChop } : {}) },
         eventAt: c.candleStart + interval
       });
     }
@@ -1684,9 +1691,9 @@ export class Engine {
 
 /** EMA 9/15 gap at one candle of a closed series (for the NOT CONFIRMED message after a catch-up). */
 /** Choppy reading for the alert label; a failure here must never stop an alert, so it just gives no label. */
-function safeChop(candles: readonly Candle[], marginPct: number): ChopInfo | null {
+function safeChop(candles: readonly Candle[], tf: Timeframe, marginPct: number): ChopInfo | null {
   try {
-    return chopInfo(candles, PAIR, marginPct);
+    return chopInfo(candles, tf, PAIR, marginPct);
   } catch {
     return null;
   }

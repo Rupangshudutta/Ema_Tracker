@@ -8,10 +8,12 @@ import { alertLine, renderAlert, renderDailyReport, type AlertPayload, type Mess
 import { DEFAULT_USER_SETTINGS, storedSettings, validateUserSettings, type UserSettings } from '../core/config/settings.ts';
 import type { Candle } from '../core/domain/candles.ts';
 import type { DeltaClient } from '../core/exchange/delta.ts';
-import { ForecastDb } from '../core/forecast/db.ts';
+import { buildEvents } from '../core/forecast/dataset.ts';
+import { eventId, ForecastDb } from '../core/forecast/db.ts';
+import { FEATURE_NAMES } from '../core/forecast/config.ts';
 import { replayCrosses } from '../core/forecast/events.ts';
 import { csvField, renderForecast } from '../core/forecast/render.ts';
-import { BTC_SYMBOL, chopInfo, ForecastService } from '../core/forecast/service.ts';
+import { BTC_SYMBOL, chopInfo, ForecastService, REPLAY_VERSION } from '../core/forecast/service.ts';
 import type { TelegramResult } from '../core/notify/telegram.ts';
 import { Store } from '../core/store/store.ts';
 import { openSqlite } from '../runtimes/docker/sqlite.ts';
@@ -113,9 +115,19 @@ describe('forecast job', () => {
     const crosses = replayCrosses(coin, PAIR, 0.05).filter(c => c.index > 4000 && c.index < 4100);
     const c = crosses[0]!;
     const closeAt = coin[c.index]!.start + MIN15;
+    db.putCandles(BTC_SYMBOL, '15m', btc.slice(3990, c.index + 1), closeAt); // BTC is kept current by its top-ups
     service.recordClose('SYNUSD', '15m', coin.slice(c.index - 149, c.index + 1), [{ candleStart: c.candleStart, direction: c.direction, close: c.close, hidden: false }], 0.05, null, closeAt);
     const notes = service.makeForecasts(s, closeAt);
     assert.equal(notes.length, 1);
+    // Train/serve parity: the live cross's features are the ones a replay of the whole history gives it.
+    const live = db.event(eventId('SYNUSD', '15m', c.candleStart, c.direction))!;
+    const replayed = buildEvents('SYNUSD', '15m', coin.slice(0, c.index + 200), { marginPct: 0.05, periods: PAIR, btcCloseByStart: new Map(btc.map(b => [b.start, b.close])) }).find(e => e.candleStart === c.candleStart)!;
+    for (const n of FEATURE_NAMES) {
+      const a = live.features[n];
+      const b = replayed.features[n];
+      assert.ok(Number.isNaN(a) ? Number.isNaN(b) : Math.abs(a - b) <= 1e-6 * Math.max(1, Math.abs(b)), `${n}: live ${a}, replay ${b}`);
+    }
+    assert.ok(Number.isFinite(live.features.prev_run_mfe), 'the previous run is known at the live cross (it was always empty before)');
     // The panel's detail view shows the data behind the card.
     const d = service.detail('SYNUSD', '15m', watched, s, closeAt)!;
     assert.ok(d.history.done && d.history.btcReady);
@@ -131,7 +143,7 @@ describe('forecast job', () => {
     assert.equal(d.recentRuns[0]!.candleStart, c.candleStart, 'newest run first');
     assert.equal(d.recentRuns[0]!.status, 'open');
     assert.equal(service.detail('NOPEUSD', '15m', watched, s, closeAt), null);
-    assert.match(notes[0]!.html, /Forecast/);
+    assert.match(notes[0]!.html, /FORECAST/);
     assert.match(notes[0]!.html, /Confidence/);
     assert.equal(service.makeForecasts(s, closeAt).length, 0, 'one forecast per cross');
 
@@ -245,31 +257,78 @@ describe('background work order', () => {
   });
 });
 
+describe('replay after an update (REPLAY_VERSION)', () => {
+  it('replays every series once and refreshes stored runs in place: features and sideways flag', async () => {
+    const coin = ohlc(walk(3000, 11));
+    const btc = ohlc(walk(3000, 5));
+    const end = coin[coin.length - 1]!.start + MIN15;
+    const { service, db, store } = setup();
+    const delta = fakeDelta({ SYNUSD: coin, [BTC_SYMBOL]: btc });
+    const watched = new Map([['SYNUSD', ['15m' as const]]]);
+    for (let i = 0; i < 40; i++) await service.step(delta.client, watched, settings(), end, 10, 5);
+    assert.equal(db.replayVersion(), REPLAY_VERSION);
+    const done = db.doneEvents('SYNUSD', '15m', 'up', 0.05);
+    const e = done[done.length - 1]!;
+    assert.ok(Number.isFinite(e.features.prev_run_mfe));
+    const id = eventId(e.symbol, e.timeframe, e.candleStart, e.direction);
+    // Make it look like a run stored by older code: the old flag and an empty previous-run feature.
+    store.sql.run("UPDATE fc_event SET choppy = 1, features = json_set(features, '$[2]', NULL) WHERE id = ?", id);
+    store.sql.run("UPDATE meta SET value = '1' WHERE key = 'fc_replay_version'");
+    for (let i = 0; i < 40; i++) await service.step(delta.client, watched, settings(), end, 10, 5);
+    const after = db.event(id)!;
+    assert.equal(after.choppy, e.choppy, 'flag back to what the sideways rule says');
+    assert.ok(Math.abs(after.features.prev_run_mfe - e.features.prev_run_mfe) < 1e-6, 'feature rebuilt');
+    assert.equal(db.replayVersion(), REPLAY_VERSION);
+    assert.equal(db.doneEvents('SYNUSD', '15m', 'up', 0.05).length, done.length, 'nothing deleted or doubled');
+  });
+});
+
 describe('choppy label and forecast text', () => {
-  it('reads a sideways market as choppy and a clean trend as not', () => {
+  it('reads the sideways box at the alert and keeps the old readings as information only', () => {
     const flat = ohlc(Array.from({ length: 200 }, (_, i) => 100 + Math.sin(i / 2) * 0.3));
     const trend = ohlc(Array.from({ length: 200 }, (_, i) => 100 * 1.003 ** i));
-    assert.equal(chopInfo(flat, PAIR, 0.05)?.choppy, true);
-    assert.equal(chopInfo(trend, PAIR, 0.05)?.choppy, false);
-    assert.equal(chopInfo(trend.slice(0, 30), PAIR, 0.05), null, 'too few candles: no label');
+    const flatInfo = chopInfo(flat, '15m', PAIR, 0.05)!;
+    assert.equal(flatInfo.choppy, false, 'a steady wave with no big candle is not a box (the old label said choppy)');
+    assert.ok(flatInfo.chop > 50 && Number.isFinite(flatInfo.adx), 'the old readings are still there');
+    assert.equal(chopInfo(trend, '15m', PAIR, 0.05)?.choppy, false);
+    assert.equal(chopInfo(trend.slice(0, 30), '15m', PAIR, 0.05), null, 'too few candles: no label');
+    // A big 1h candle (4 x 15m, +3%) and then four quiet hours inside it.
+    const boxed = ohlc([...Array.from({ length: 140 }, (_, i) => 100 + Math.sin(i / 2) * 0.1), 100.8, 101.6, 102.4, 103.2, ...Array.from({ length: 16 }, (_, i) => 101.6 + Math.sin(i) * 0.3)]);
+    const aligned = boxed.map((c, i) => ({ ...c, start: Date.UTC(2026, 0, 1) + i * MIN15 }));
+    const info = chopInfo(aligned, '15m', PAIR, 0.05)!;
+    assert.equal(info.choppy, true);
+    assert.equal(info.box?.timeframe, '1h');
+    assert.equal(info.box?.inside, 4);
   });
 
-  it('adds the choppy line only to choppy alerts; others read exactly as before', () => {
+  it('adds the sideways line only to sideways alerts; others read exactly as before', () => {
     const base: AlertPayload = { type: 'confirmed', symbol: 'BTCUSD', timeframe: '15m', direction: 'up', candleStart: T0, close: 101.5, spreadPct: 0.081, marginPct: 0.05, realtimeAt: null, realtimeCancelled: false, ctx: null };
     const plain = renderAlert('abc', base, { timeZone: 'Asia/Kolkata', lateMs: 0 });
-    assert.doesNotMatch(plain, /choppy|Market:/);
-    const chop = renderAlert('abc', { ...base, chop: { choppy: true, chop: 66, adx: 14, crosses50: 5 } }, { timeZone: 'Asia/Kolkata', lateMs: 0 });
-    assert.match(chop, /⚠️ Market: choppy \(chop 66, ADX 14, 5 crosses in 50 bars\)/);
-    assert.equal(chop.replace(/\n⚠️ Market: choppy[^\n]*/, ''), plain);
-    assert.match(alertLine({ ...base, chop: { choppy: true, chop: 66, adx: 14, crosses50: 5 } }), /⚠️ choppy$/);
+    assert.doesNotMatch(plain, /choppy|sideways|Market:/);
+    const box = { timeframe: '1h', start: Date.UTC(2026, 0, 1, 7, 30), high: 103.2, low: 100.8, size: 3.1, inside: 3 };
+    const chop = renderAlert('abc', { ...base, chop: { choppy: true, box, chop: 66, adx: 14, crosses50: 5 } }, { timeZone: 'Asia/Kolkata', lateMs: 0 });
+    assert.match(chop, /⚠️ Market: sideways, inside the big 1h candle of 1 Jan 13:00 \(100\.8 to 103\.2\) for 3 candles/, 'clock time in the owner\'s time zone');
+    assert.equal(chop.replace(/\n⚠️ Market: sideways[^\n]*/, ''), plain);
+    assert.match(alertLine({ ...base, chop: { choppy: true, box, chop: 66, adx: 14, crosses50: 5 } }), /⚠️ choppy$/);
+    // A reading stored before this rule (no box) still renders.
+    assert.match(renderAlert('abc', { ...base, chop: { choppy: true, chop: 66, adx: 14, crosses50: 5 } }, { timeZone: 'UTC', lateMs: 0 }), /⚠️ Market: sideways$/m);
   });
 
-  it('writes the forecast in the cross direction and quotes CSV fields', () => {
+  it('writes the forecast in short sections, signed in the cross direction, and quotes CSV fields', () => {
     const f = { maxRun: { p25: 0.4, p50: 0.9, p75: 1.6 }, windowMax: { p25: 0.2, p50: 0.5, p75: 0.9 }, windowClose: { p25: -0.2, p50: 0.1, p75: 0.4 }, runBars: { p25: 6, p50: 14, p75: 30 }, barsToPeak: 9, dipFirst: 0.3, reach1: 0.45, reach2: 0.2, ownEvents: 120, ownShare: 0.55, neighbours: 25 };
     const down = renderForecast({ symbol: 'ETHUSD', timeframe: '15m', direction: 'down', kind: 'confirmed', entry: 2500, forecast: f, windowBars: 16, capBars: 96, confidence: 'medium', chop: null });
-    assert.match(down, /likely low −0\.90% \(range −0\.40% to −1\.60%\)/);
-    assert.match(down, /Next 4 h: likely best −0\.50% · likely close −0\.10%/);
-    assert.match(down, /Confidence: Medium · 25 similar of 120 ETHUSD crosses, 45% from all coins/);
+    assert.match(down, /^🔮 <b>FORECAST<\/b> · <b>ETHUSD 15m<\/b> · 🔴 bearish\nEntry <b>2,500<\/b> · Confidence 🟡 <b>Medium<\/b>\n\n/);
+    assert.match(down, /🎯 <b>Whole move<\/b> \(until the next bullish cross\)\nBest low: <b>−0\.90%<\/b> · range −0\.40% to −1\.60%/);
+    assert.match(down, /Lasts: <b>about 3 h 30 min<\/b> · range 1 h 30 min to 7 h 30 min/);
+    assert.match(down, /Peak after about 2 h 15 min · dip against first \+0\.30%/, 'a bearish dip goes up');
+    assert.match(down, /⏱ <b>Next 4 h<\/b>\nBest: <b>−0\.50%<\/b> · close: <b>−0\.10%<\/b>/);
+    assert.match(down, /Reach −1%: <b>45%<\/b> · reach −2%: <b>20%<\/b>/);
+    assert.match(down, /From 25 similar of 120 past ETHUSD crosses, 45% from all coins\./);
+    const long = renderForecast({ symbol: 'ETHUSD', timeframe: '15m', direction: 'up', kind: 'realtime', entry: 2500, forecast: { ...f, runBars: { p25: 50, p50: 96, p75: 96 }, ownShare: 0 }, windowBars: 16, capBars: 96, confidence: 'high', chop: { choppy: true, chop: 60, adx: 15, crosses50: 2 } });
+    assert.match(long, /· ⚡ realtime \(candle still open\)/);
+    assert.match(long, /Lasts: <b>over 24 h<\/b> · range 12 h 30 min to over 24 h/, 'runs at the cap are lower bounds');
+    assert.match(long, /🌊 Market: ⚠️ <b>sideways<\/b>/);
+    assert.match(long, /From all coins \(ETHUSD has only 120 past crosses on this side\)/);
     assert.equal(csvField('a,b'), '"a,b"');
     assert.equal(csvField('say "hi"'), '"say ""hi"""');
     assert.equal(csvField(Number.NaN), '');

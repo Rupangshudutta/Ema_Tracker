@@ -122,8 +122,5 @@ export function checkModelConfig(raw: unknown): { ok: true; value: ModelConfig }
 export const modelConfigKey = (c: ModelConfig): string =>
   [c.features.join('+'), c.kMin, c.kMax, c.halfLifeDays, c.minOwnEvents, c.poolPrior, c.uniformShare, c.bandScale].join('|');
 
-/** Choppy label until each coin learns its own cut-off. */
-export const CHOP_RULES = { chopAbove: 61.8, crossesAtLeast: 4, adxBelow: 20 } as const;
-
 /** Candles needed before the first cross can be used (EMA 200 and the 100-bar ranks need this much). */
 export const FEATURE_WARMUP_BARS = 250;

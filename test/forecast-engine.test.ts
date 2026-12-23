@@ -14,42 +14,69 @@ const zigzag = (t: number): number => 100 + Math.sin((t / TF) * 0.7) * 0.6;
 const CONFIRMED = /✅ <b>CONFIRMED<\/b>/;
 const REALTIME = /⚡ <b>REALTIME<\/b>/;
 
-function world(): FakeWorld {
+const HOUR = 60 * MIN;
+/**
+ * Sideways boxes (the owner's rule): every 6 hours one big 1h candle (3 points, about four ordinary 1h candles), then
+ * five hours of the small wave inside its range. Crosses in the box hours read sideways; the big hour does not.
+ */
+function boxPrice(t: number): number {
+  const k = Math.floor((t - START) / (6 * HOUR));
+  const phase = t - START - k * 6 * HOUR;
+  const up = k % 2 === 0;
+  const before = up ? 100 : 101.5;
+  if (phase < HOUR) return before + (up ? 3 : -3) * (phase / HOUR);
+  return (up ? 101.5 : 100) + Math.sin((t / TF) * 0.7) * 0.6;
+}
+
+function world(price: (t: number) => number = zigzag): FakeWorld {
   const w = new FakeWorld(START - 60 * MIN + 3500);
-  w.coins.set('ZIGUSD', { turnover: 300e6, price: zigzag });
+  w.coins.set('ZIGUSD', { turnover: 300e6, price });
   return w;
 }
 
 describe('engine: choppy market (owner-approved)', () => {
-  it('labels choppy CONFIRMED alerts when Hide choppy alerts is off', async () => {
-    const w = world();
+  it('labels CONFIRMED alerts inside a big 1h candle as sideways when Hide choppy alerts is off', async () => {
+    const w = world(boxPrice);
     const engine = makeEngine(w);
-    await runUntil(w, engine, START + 4 * 60 * MIN);
+    await runUntil(w, engine, START + 12 * HOUR);
     const confirmed = w.sent().filter(t => CONFIRMED.test(t));
-    assert.ok(confirmed.length > 0, 'the sideways coin crosses');
-    assert.ok(confirmed.every(t => /⚠️ Market: choppy/.test(t)), 'each one carries the choppy line');
+    const sideways = confirmed.filter(t => /⚠️ Market: sideways, inside the big 1h candle of \d+ [A-Z][a-z]+ \d\d:\d\d \([\d.]+ to [\d.]+\) for \d candles/.test(t));
+    assert.ok(sideways.length > 0, 'crosses inside the box carry the sideways line');
+    assert.ok(sideways.length < confirmed.length, 'crosses outside a box carry no line');
   });
 
-  it('sends no choppy CONFIRMED or REALTIME alerts when Hide choppy alerts is on, and counts them', async () => {
-    const w = world();
+  it('sends no sideways CONFIRMED or REALTIME alerts when Hide choppy alerts is on, and counts them', async () => {
+    const w = world(boxPrice);
     const engine = makeEngine(w);
     assert.ok(engine.updateSettings('test', 'test', s => ({ ...s, forecast: { ...s.forecast, hideChoppy: true } })).ok);
-    await runUntil(w, engine, START + 4 * 60 * MIN);
+    await runUntil(w, engine, START + 12 * HOUR);
     for (let m = 0; m < 30; m++) {
       w.now += MIN;
       w.tick('ZIGUSD');
       await engine.wake();
     }
     const texts = w.sent();
-    assert.equal(texts.filter(t => CONFIRMED.test(t) || REALTIME.test(t) || /NOT CONFIRMED|REALTIME CANCELLED/.test(t)).length, 0);
+    assert.equal(texts.filter(t => /Market: sideways/.test(t)).length, 0, 'no sideways alert is sent');
+    assert.ok(texts.some(t => CONFIRMED.test(t)), 'alerts outside a box still go out');
     const stats = engine.store.peekStats();
     assert.ok((stats.alerts_hidden_choppy ?? 0) > 0, 'hidden alerts are counted for the daily report');
   });
 });
 
+describe('engine: readings stored by the old choppy rule', () => {
+  it('are not used after the update (the next close stores a sideways-box reading)', () => {
+    const engine = makeEngine(world());
+    engine.store.setMeta('chop:ZIGUSD|15m', JSON.stringify({ choppy: true, chop: 66, adx: 14, crosses50: 5 }));
+    engine.store.setMeta('chop:ZIGUSD|5m', JSON.stringify({ choppy: true, box: { timeframe: '15m', start: START, high: 2, low: 1, size: 2, inside: 1 }, chop: 50, adx: 30, crosses50: 1 }));
+    const chopOf = (k: string): unknown => (engine as unknown as { chopOf(k: string): unknown }).chopOf(k);
+    assert.equal(chopOf('ZIGUSD|15m'), null);
+    assert.equal((chopOf('ZIGUSD|5m') as { choppy: boolean }).choppy, true);
+  });
+});
+
 describe('engine: Hide choppy keeps each alert story whole', () => {
   it('a REALTIME alert that was sent always gets its result, even when the close reads choppy', async () => {
-    const w = world();
+    const w = world(boxPrice);
     const engine = makeEngine(w);
     assert.ok(engine.updateSettings('test', 'test', s => ({ ...s, forecast: { ...s.forecast, hideChoppy: true } })).ok);
     await runUntil(w, engine, START + 2 * 60 * MIN);
@@ -88,7 +115,7 @@ describe('engine: forecast replies (owner-approved)', () => {
     assert.ok(zig.events.up + zig.events.down > 100, `learned runs ${zig.events.up + zig.events.down}`);
 
     const calls = w.telegram.filter(c => c.method === 'sendMessage');
-    const forecasts = calls.filter(c => /📈 <b>Forecast<\/b>/.test(String(c.body.text)));
+    const forecasts = calls.filter(c => /🔮 <b>FORECAST<\/b>/.test(String(c.body.text)));
     assert.ok(forecasts.length > 0, 'forecasts were sent');
     for (const f of forecasts) {
       const reply = f.body.reply_parameters as { message_id: number } | undefined;
@@ -154,7 +181,7 @@ describe('engine: forecast replies (owner-approved)', () => {
     assert.equal(panel.paused, true);
     assert.equal(panel.usage?.written, 85_000);
     assert.ok(w.sent().filter(t => CONFIRMED.test(t)).length > alertsBefore, 'CONFIRMED alerts still go out');
-    assert.equal(w.sent().filter(t => /📈 <b>Forecast<\/b>/.test(t)).length, 0, 'no forecast replies while paused');
+    assert.equal(w.sent().filter(t => /🔮 <b>FORECAST<\/b>/.test(t)).length, 0, 'no forecast replies while paused');
     assert.equal(engine.store.recentLog(50).filter(l => l.kind === 'forecast_paused').length, 1, 'logged once for the day');
   });
 

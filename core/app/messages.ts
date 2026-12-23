@@ -145,7 +145,7 @@ export function renderAlert(id: string, p: AlertPayload, o: RenderOptions): stri
         `EMA 9 closed ${sideWord(p.direction)} EMA 15: gap ${fmtPct(p.spreadPct, 3)} (margin ${p.marginPct.toFixed(2)}%)`,
         contextLine(`Close ${fmtPrice(p.close)}`, p.ctx, p)
       );
-      if (p.chop) lines.push(chopLine(p.chop));
+      if (p.chop) lines.push(chopLine(p.chop, o.timeZone));
       if (p.realtimeAt !== null && p.realtimeCancelled) lines.push('↩️ The realtime alert was cancelled before the close, but the close confirmed the cross.');
       else if (p.realtimeAt !== null) lines.push(`⚡ The realtime alert came ${fmtDuration(closeAt(p) - p.realtimeAt)} before the close.`);
       lines.push(`Candle ${fmtTime(p.candleStart, o.timeZone)}–${fmtTime(closeAt(p), o.timeZone)} ${tz} · <code>${id}</code>`);
@@ -157,7 +157,7 @@ export function renderAlert(id: string, p: AlertPayload, o: RenderOptions): stri
         `${dirIcon(p.direction)} ${coin(p)} ${dirWord(p.direction)} cross`,
         `On the live price EMA 9 is ${sideWord(p.direction)} EMA 15: gap ${fmtPct(p.spreadPct, 3)} (margin ${p.marginPct.toFixed(2)}%)`,
         contextLine(`Price ${fmtPrice(p.price)}`, p.ctx, p),
-        ...(p.chop ? [chopLine(p.chop)] : []),
+        ...(p.chop ? [chopLine(p.chop, o.timeZone)] : []),
         `Candle closes ${fmtTime(closeAt(p), o.timeZone)} ${tz}; you get CONFIRMED or NOT CONFIRMED then. · <code>${id}</code>`
       );
       break;

@@ -96,6 +96,22 @@ export function labelCross(
   };
 }
 
+/**
+ * Best move of a run in its own direction: the highest high (bullish) or lowest low (bearish) of candles
+ * from + 1 .. to against the close of candle `from`, in percent (>= 0). This is the previous run's max run as it
+ * stood when the next cross closed, so it uses no candle after `to` (the prev_run_mfe feature).
+ */
+export function runMfe(candles: readonly Candle[], from: number, direction: Direction, to: number): number {
+  const entry = candles[from]?.close;
+  if (entry === undefined || !(entry > 0) || to <= from || to >= candles.length) return Number.NaN;
+  let best = 0;
+  for (let j = from + 1; j <= to; j++) {
+    const c = candles[j]!;
+    best = Math.max(best, direction === 'up' ? (c.high / entry - 1) * 100 : (1 - c.low / entry) * 100);
+  }
+  return best;
+}
+
 /** Splits candles into contiguous runs (no missing candle inside a run), dropping duplicates. */
 export function contiguousSegments(candles: readonly Candle[], intervalMs: number): Candle[][] {
   const sorted = [...candles].filter(c => Number.isFinite(c.close) && c.close > 0 && c.start % intervalMs === 0).sort((a, b) => a.start - b.start);

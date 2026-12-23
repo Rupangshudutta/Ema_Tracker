@@ -246,6 +246,21 @@ export class ForecastDb {
     if (this.sql.run("UPDATE fc_event SET labels = ? WHERE id = ? AND status = 'done' AND json_extract(labels, '$.windowBars') <> ?", JSON.stringify(labels), id, labels.windowBars)) this.version++;
   }
 
+  /** New features and sideways flag for a stored run, written only when they changed (a replay after an update). */
+  refreshEvent(id: string, features: Features, choppy: boolean): void {
+    if (this.sql.run('UPDATE fc_event SET features = ?, choppy = ? WHERE id = ? AND (features IS NOT ? OR choppy <> ?)', fromFeatures(features), choppy ? 1 : 0, id, fromFeatures(features), choppy ? 1 : 0)) this.version++;
+  }
+
+  /** Which way of building replayed runs the stored ones come from (null before version 2). */
+  replayVersion(): number | null {
+    const r = this.sql.all<{ value: string }>("SELECT value FROM meta WHERE key = 'fc_replay_version'")[0];
+    return r ? Number(r.value) : null;
+  }
+
+  setReplayVersion(v: number): void {
+    this.sql.run("INSERT INTO meta (key, value) VALUES ('fc_replay_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", String(v));
+  }
+
   setLabels(id: string, labels: StoredLabels | null, status: EventStatus): void {
     this.sql.run('UPDATE fc_event SET labels = ?, status = ? WHERE id = ?', labels ? JSON.stringify(labels) : null, status, id);
     this.version++;

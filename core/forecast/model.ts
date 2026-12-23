@@ -205,7 +205,18 @@ export function forecast(own: readonly LabeledEvent[], pooled: readonly LabeledE
     return { p25: Math.max(floor, p50 - cfg.bandScale * (p50 - p25)), p50, p75: p50 + cfg.bandScale * (p75 - p50) };
   };
   const maxRun = inAtr(l => l.mfePct);
-  const reach = (level: number): number => samples.reduce((acc, s, i) => acc + (maxRun[i]! >= level ? s.w : 0), 0) / w.reduce((a, b) => a + b, 0);
+  // A past cross whose move cannot be scaled (ATR 0 or missing) counts as neither reaching nor missing the level
+  // (0 when none can be scaled, so a test's running Brier sum never turns NaN).
+  const reach = (level: number): number => {
+    let hit = 0;
+    let total = 0;
+    samples.forEach((s, i) => {
+      if (!Number.isFinite(maxRun[i]!)) return;
+      total += s.w;
+      if (maxRun[i]! >= level) hit += s.w;
+    });
+    return total > 0 ? hit / total : 0;
+  };
   return {
     maxRun: range(maxRun, 0),
     windowMax: range(inAtr(l => l.windowMaxPct), 0),
