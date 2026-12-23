@@ -136,6 +136,18 @@ To switch it on, make one key and save it twice (until then the job only says th
 Without the Worker secret the two tuner endpoints answer 404; nothing else changes. The Docker spare keeps the default
 settings.
 
+**Neural network experiment** (phase 2 of the neural network plan): every Monday at 04:00 IST, after the tuning run, a
+second GitHub Actions job (`.github/workflows/nn-experiment.yml`) downloads the same crosses and checks whether a small
+network on top of the forecast (`core/forecast/nn.ts`: 16 features, timeframe, side and the forecast itself in, a
+corrected max run, window close and +1%/+2% chances out) beats the forecast on the newest 3 calendar months. Each
+month the network trains only on crosses whose runs had finished before that month, picks how much of its correction
+to use on the newest 15% of that history, and is then scored next to the forecast the bot would have sent. A timeframe
+passes only if the network is 3% or more better in each of the 3 months, on 300 or more crosses, with the band holding
+40 to 60% of actual runs. The job only reports: its verdict is in the run's summary. It uploads nothing and the bot
+does not use the network. Building it into the bot (phase 3, a Forecast models panel switch that is off by default)
+only makes sense for a timeframe that passes. By hand: `FORECAST_API_KEY=... node scripts/nn-experiment.ts`, or
+`--input=crosses.json` for a download saved by the tuner.
+
 Code in `core/forecast`; requirements in issue #4; every setting in [docs/SETTINGS_REFERENCE.md](docs/SETTINGS_REFERENCE.md).
 
 **Before a rollback to older code**: turn Forecast off and Auto add on first. Older code does not know those settings

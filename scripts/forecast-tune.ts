@@ -14,90 +14,12 @@
 // search budget), --timeframes=15m,1h, --out=result.json, --summary=path (a Markdown table, e.g. $GITHUB_STEP_SUMMARY).
 import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { isTimeframe, TIMEFRAMES, type Timeframe } from '../core/config/settings.ts';
-import { DEFAULT_MODEL, FEATURE_NAMES, checkModelConfig, type Features, type ModelConfig } from '../core/forecast/config.ts';
-import type { EventLabels } from '../core/forecast/events.ts';
-import type { LabeledEvent } from '../core/forecast/model.ts';
+import { DEFAULT_MODEL, checkModelConfig, type ModelConfig } from '../core/forecast/config.ts';
 import { tuneTimeframe, type TuneResult } from '../core/forecast/tune.ts';
+import { DEFAULT_BASE_URL, arg, download, fail, flag, toEvents, type Download } from './forecast-data.ts';
 
-const DEFAULT_BASE_URL = 'https://ema-tracker.rupangshudutta.workers.dev';
-const PAGE = 500;
 /** Fewer finished crosses than this on a timeframe (all coins) are not worth tuning yet. */
 const MIN_EVENTS = 200;
-
-const arg = (name: string): string | undefined => process.argv.find(a => a.startsWith(`--${name}=`))?.slice(name.length + 3);
-const flag = (name: string): boolean => process.argv.includes(`--${name}`);
-
-interface ExportEvent {
-  id: string;
-  symbol: string;
-  timeframe: string;
-  direction: string;
-  candleStart: number;
-  features: (number | null)[] | null;
-  labels: EventLabels | null;
-}
-
-interface Download {
-  margin: number;
-  tuning: Record<string, { config?: unknown } | undefined>;
-  events: ExportEvent[];
-}
-
-function fail(message: string): never {
-  console.error(`forecast-tune: ${message}`);
-  process.exit(1);
-}
-
-async function download(baseUrl: string, key: string): Promise<Download> {
-  const out: Download = { margin: Number.NaN, tuning: {}, events: [] };
-  let after = '';
-  for (let page = 0; page < 10_000; page++) {
-    const url = `${baseUrl}/api/forecast/export?limit=${PAGE}&after=${encodeURIComponent(after)}`;
-    let res: Response | null = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      res = await fetch(url, { headers: { authorization: `Bearer ${key}` } });
-      if (res.status < 500) break;
-      await new Promise(r => setTimeout(r, 2000 * (attempt + 1)));
-    }
-    if (!res) fail('no answer from the Worker');
-    const body = (await res.json().catch(() => null)) as (Download & { next: string | null; error?: string }) | null;
-    if (!res.ok || !body) fail(`download stopped on page ${page + 1}: HTTP ${res.status} ${body?.error ?? ''}`.trim());
-    if (page === 0) {
-      out.margin = body.margin;
-      out.tuning = body.tuning ?? {};
-    } else if (body.margin !== out.margin) {
-      fail('the margin changed during the download: run again');
-    }
-    out.events.push(...body.events);
-    if (!body.next) return out;
-    after = body.next;
-  }
-  fail('too many pages');
-}
-
-/** Turns downloaded rows into model events; rows with missing parts are skipped (and counted). */
-function toEvents(rows: readonly ExportEvent[]): { byTf: Map<Timeframe, LabeledEvent[]>; skipped: number } {
-  const byTf = new Map<Timeframe, LabeledEvent[]>();
-  let skipped = 0;
-  for (const r of rows) {
-    const l = r.labels;
-    if (!isTimeframe(r.timeframe) || (r.direction !== 'up' && r.direction !== 'down') || !Array.isArray(r.features) || r.features.length !== FEATURE_NAMES.length || !l || !Number.isFinite(l.mfePct) || !Number.isFinite(l.completeAtStart)) {
-      skipped++;
-      continue;
-    }
-    const features = {} as Features;
-    FEATURE_NAMES.forEach((n, i) => {
-      const v = r.features![i];
-      features[n] = typeof v === 'number' ? v : Number.NaN;
-    });
-    // entry is not used by the model (moves are stored in percent), so it is not downloaded.
-    const e: LabeledEvent = { symbol: r.symbol, timeframe: r.timeframe, direction: r.direction, candleStart: r.candleStart, entry: Number.NaN, features, labels: l };
-    let list = byTf.get(r.timeframe);
-    if (!list) byTf.set(r.timeframe, (list = []));
-    list.push(e);
-  }
-  return { byTf, skipped };
-}
 
 const pct = (v: number, d = 1): string => (Number.isFinite(v) ? `${(v * 100).toFixed(d)}%` : '-');
 const num = (v: number, d = 3): string => (Number.isFinite(v) ? v.toFixed(d) : '-');

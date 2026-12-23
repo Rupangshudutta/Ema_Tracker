@@ -1,0 +1,55 @@
+# Weekly neural network experiment (phase 2 of the neural network plan): downloads the bot's finished crosses and
+# checks whether a small network on top of the forecast beats it on the newest months. It only reports: the verdict
+# per timeframe is in the job summary and the result file. It uploads nothing to the Worker and changes nothing in
+# the bot. Free on GitHub-hosted runners for this public repository.
+#
+# Needs the repository secret FORECAST_API_KEY (the same value as the Worker secret of that name). Until it is set,
+# the job says so and ends without failing. Optional repository variable FORECAST_BASE_URL.
+name: Neural network experiment
+
+on:
+  schedule:
+    - cron: '30 22 * * 0' # Sundays 22:30 UTC = Mondays 04:00 IST, after the tuning run
+  workflow_dispatch:
+    inputs:
+      months:
+        description: 'Test months'
+        type: number
+        default: 3
+      seeds:
+        description: 'Nets averaged per model'
+        type: number
+        default: 5
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nn-experiment
+  cancel-in-progress: false
+
+jobs:
+  experiment:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      # The experiment uses no npm packages, so there is nothing to install.
+      - name: Run the experiment
+        env:
+          FORECAST_API_KEY: ${{ secrets.FORECAST_API_KEY }}
+          FORECAST_BASE_URL: ${{ vars.FORECAST_BASE_URL }}
+          MONTHS: ${{ inputs.months || 3 }}
+          SEEDS: ${{ inputs.seeds || 5 }}
+        run: node scripts/nn-experiment.ts --months="$MONTHS" --seeds="$SEEDS" --out=nn-result.json --summary="$GITHUB_STEP_SUMMARY"
+      - name: Keep the result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nn-experiment-result
+          path: nn-result.json
+          if-no-files-found: ignore
+          retention-days: 30
