@@ -1,0 +1,21 @@
+flowchart LR
+  si["seriesIndicators"] --> atr["atr"] --> tr["trueRanges"]
+  si --> pr1["percentRank of atr_pct"]
+  si --> bb["bollingerWidthPct"] --> pr2["percentRank"]
+  si --> ch["choppiness"] --> tr
+  si --> er["efficiencyRatio"]
+  si --> ad["adx"] --> tr
+  si --> rs["rsi"]
+  si --> ema["emaAligned 9, 15, 200"]
+  si --> htf["higherTimeframeSide"] --> ema
+  fa["featuresAt"] --> si
+  fa --> f16["16 features"]
+  rc["replayCrosses"] --> evc["evaluateConfirmed (the alert rule)"]
+  fa -. "crosses_50 from" .-> rc
+  rm["runMfe"] --> f16
+  box["sidewaysBox"] --> hb["higherBars"]
+  box --> atr
+  ci["chopInfo"] --> box
+  ci --> ch
+  ci --> ad
+  ci --> rc

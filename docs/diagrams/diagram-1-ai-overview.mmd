@@ -1,0 +1,32 @@
+flowchart TD
+  delta["Delta Exchange India<br/>public candles"] --> cycle["Engine.processSeries<br/>closed candles, CONFIRMED rule"]
+  cycle --> alert["CONFIRMED alert<br/>with sideways label"] --> tg["Telegram"]
+  cycle -- "recordClose" --> queue["ForecastService queue<br/>(memory)"]
+  queue -- "forecastJob, own wake-up" --> live["live event<br/>16 features, open run"]
+  live --> knn["forecast()<br/>nearest neighbours"]
+  knn --> reply["forecast reply<br/>to the alert"] --> tg
+  subgraph store["Durable Object SQLite (fc_* tables)"]
+    candles["fc_candles, fc_series"]
+    events["fc_event<br/>runs + labels"]
+    fcs["fc_forecast<br/>forecasts + scores"]
+    meta["meta row fc_tuning<br/>tuned settings"]
+  end
+  live --> events
+  knn --> fcs
+  bg["step(), every minute"] --> backfill["backfillPage / topUp"] --> candles
+  bg --> replay["replaySlice<br/>old crosses to runs"] --> events
+  bg --> label["labelPass<br/>measure finished runs"] --> events
+  label --> scoreF["scoreIfForecast"] --> fcs
+  bg --> test["evalSlice<br/>walk-forward test"] --> conf["confidence"] --> reply
+  events -- "history the next forecast reads" --> knn
+  fcs --> daily["dailyCsv<br/>09:00 report + CSV"] --> tg
+  subgraph gha["GitHub Actions, weekly (free)"]
+    tune["forecast-tune.ts<br/>tuneTimeframe"]
+    nn["nn-experiment.ts<br/>runExperiment, upload if it passes"]
+  end
+  events -- "GET /api/forecast/export" --> tune
+  events -- "GET /api/forecast/export" --> nn
+  tune -- "PUT /api/forecast/tuning<br/>only if 2% better" --> meta
+  meta -- "modelFor()" --> knn
+  nn -- "PUT /api/forecast/neural<br/>only if it passes" --> nnstore["meta: stored network"]
+  nnstore -. "correctForecast, only with Neural network on" .-> knn

@@ -355,7 +355,23 @@ reaching +1%. The extra warm-up costs a replay slice about 0.9 ms more CPU (2.5 
 not on Cloudflare); replay slices now build only the crosses they store. If Cloudflare ever reports exceeded CPU,
 lower `REPLAY_SLICE` in `service.ts`.
 
+### The diagrams
+
+Each diagram below is a picture, so it opens everywhere, also in GitHub's phone app (where a live Mermaid block can
+show "Unable to render rich display"). Tap a picture for the sharp SVG. Its Mermaid code is under it, in a fold, and
+draws as an interactive diagram on GitHub's website. Other ways to read them:
+
+- [All diagrams with notes as one PDF](docs/diagrams/ema-tracker-diagrams.pdf) (16 pages, landscape)
+- [Diagram page with notes](https://claude.ai/artifact/JC97xFvMV3Z2oo3keQV2FU) (private to the repository owner until shared)
+- [docs/diagrams](docs/diagrams/) holds the source of each diagram (`.mmd`) and its SVG and PNG; after changing one,
+  run `node scripts/render-diagrams.ts` (`npm test` fails until the pictures are drawn again)
+
 ### Diagram 1: how the AI part fits in and learns
+
+[![Diagram 1: how the AI part fits in and learns](docs/diagrams/diagram-1-ai-overview.png)](docs/diagrams/diagram-1-ai-overview.svg)
+
+<details>
+<summary>Mermaid code for Diagram 1 (<a href="docs/diagrams/diagram-1-ai-overview.svg">sharp SVG</a>, <a href="docs/diagrams/diagram-1-ai-overview.mmd">source file</a>)</summary>
 
 ```mermaid
 flowchart TD
@@ -392,7 +408,14 @@ flowchart TD
   nnstore -. "correctForecast, only with Neural network on" .-> knn
 ```
 
+</details>
+
 ### Diagram 2: from a candle close to the forecast reply (every call)
+
+[![Diagram 2: from a candle close to the forecast reply (every call)](docs/diagrams/diagram-2-candle-to-forecast.png)](docs/diagrams/diagram-2-candle-to-forecast.svg)
+
+<details>
+<summary>Mermaid code for Diagram 2 (<a href="docs/diagrams/diagram-2-candle-to-forecast.svg">sharp SVG</a>, <a href="docs/diagrams/diagram-2-candle-to-forecast.mmd">source file</a>)</summary>
 
 ```mermaid
 sequenceDiagram
@@ -433,7 +456,18 @@ sequenceDiagram
   E->>O: enqueueForecastNote (a reply to the alert), deliverNow
 ```
 
+</details>
+
 ### Diagram 3: background work every minute (history, replay, feedback, test)
+
+Shown in two parts so each one stays readable on a phone.
+
+**3a: the minute step, feedback and history**
+
+[![Diagram 3a: the minute step, feedback and history](docs/diagrams/diagram-3a-background-step.png)](docs/diagrams/diagram-3a-background-step.svg)
+
+<details>
+<summary>Mermaid code for Diagram 3a (<a href="docs/diagrams/diagram-3a-background-step.svg">sharp SVG</a>, <a href="docs/diagrams/diagram-3a-background-step.mmd">source file</a>)</summary>
 
 ```mermaid
 flowchart TD
@@ -446,7 +480,23 @@ flowchart TD
   lp --> sif["scoreIfForecast"] --> sc["db.forecastOf, rangeLoss, db.score"]
   step --> quiet["topUp for BTC and coins with open runs"] --> put1["client.candles, db.putCandles"]
   step --> hist["history turn: backfillPage"] --> put2["client.candles, closedOnly, db.putCandles, db.oldestStart"]
-  step --> mw["modelWork"]
+  step --> mw["modelWork<br/>(continued in Diagram 3b)"]
+  wake -. "daily" .-> prune["prune: pruneUnwatched, trimBefore"]
+  wake -. "limits" .-> pause["Engine.forecastPaused then dropQueued"]
+```
+
+</details>
+
+**3b: model work (replay and test)**
+
+[![Diagram 3b: model work (replay and test)](docs/diagrams/diagram-3b-model-work.png)](docs/diagrams/diagram-3b-model-work.svg)
+
+<details>
+<summary>Mermaid code for Diagram 3b (<a href="docs/diagrams/diagram-3b-model-work.svg">sharp SVG</a>, <a href="docs/diagrams/diagram-3b-model-work.mmd">source file</a>)</summary>
+
+```mermaid
+flowchart TD
+  step["ForecastService.step<br/>(Diagram 3a)"] --> mw["modelWork"]
   mw --> rs["replaySlice"]
   rs --> be["buildEvents"]
   be --> be1["replayCrosses: evaluateConfirmed"]
@@ -461,11 +511,16 @@ flowchart TD
   ev --> evd["cached: db.doneEvents, db.pooledEvents"]
   ev --> evs["evaluateSlice: forecast, rangeLoss, pinball, baselineMaxRun"]
   ev --> sum["summarise: spearman, ranks, confidenceOf"]
-  wake -. "daily" .-> prune["prune: pruneUnwatched, trimBefore"]
-  wake -. "limits" .-> pause["Engine.forecastPaused then dropQueued"]
 ```
 
+</details>
+
 ### Diagram 4: features and indicators (who computes what)
+
+[![Diagram 4: features and indicators (who computes what)](docs/diagrams/diagram-4-features.png)](docs/diagrams/diagram-4-features.svg)
+
+<details>
+<summary>Mermaid code for Diagram 4 (<a href="docs/diagrams/diagram-4-features.svg">sharp SVG</a>, <a href="docs/diagrams/diagram-4-features.mmd">source file</a>)</summary>
 
 ```mermaid
 flowchart LR
@@ -491,14 +546,23 @@ flowchart LR
   ci --> rc
 ```
 
+</details>
+
 ### Diagram 5: weekly tuning and the neural network experiment (GitHub Actions)
+
+Shown in two parts so each one stays readable on a phone.
+
+**5a: weekly tuning**
+
+[![Diagram 5a: weekly tuning](docs/diagrams/diagram-5a-weekly-tuning.png)](docs/diagrams/diagram-5a-weekly-tuning.svg)
+
+<details>
+<summary>Mermaid code for Diagram 5a (<a href="docs/diagrams/diagram-5a-weekly-tuning.svg">sharp SVG</a>, <a href="docs/diagrams/diagram-5a-weekly-tuning.mmd">source file</a>)</summary>
 
 ```mermaid
 flowchart TD
   cron["forecast-tune.yml<br/>Sun 20:30 UTC"] --> ft["scripts/forecast-tune.ts"]
-  cron2["nn-experiment.yml<br/>Sun 22:30 UTC"] --> ne["scripts/nn-experiment.ts"]
   ft --> dl["download: GET /api/forecast/export<br/>(key FORECAST_API_KEY)"]
-  ne --> dl
   dl --> api["http.ts tunerApi then Engine.forecastExport then ForecastService.exportPage then db.exportDone"]
   dl --> te["toEvents"]
   te --> tt["tuneTimeframe"]
@@ -510,6 +574,22 @@ flowchart TD
   tt -- "accepted" --> up["PUT /api/forecast/tuning"]
   up --> at["Engine.applyForecastTuning then ForecastService.applyTuning:<br/>parseTuned, checkModelConfig, db.setTuning"]
   at --> mf["modelFor: used by the next forecast and test"]
+```
+
+</details>
+
+**5b: neural network experiment and upload**
+
+[![Diagram 5b: neural network experiment and upload](docs/diagrams/diagram-5b-neural-network.png)](docs/diagrams/diagram-5b-neural-network.svg)
+
+<details>
+<summary>Mermaid code for Diagram 5b (<a href="docs/diagrams/diagram-5b-neural-network.svg">sharp SVG</a>, <a href="docs/diagrams/diagram-5b-neural-network.mmd">source file</a>)</summary>
+
+```mermaid
+flowchart TD
+  cron2["nn-experiment.yml<br/>Sun 22:30 UTC"] --> ne["scripts/nn-experiment.ts"]
+  ne --> dl["download: GET /api/forecast/export<br/>(same download as Diagram 5a)"]
+  dl --> te["toEvents"]
   te --> rx["runExperiment"]
   rx --> kr["knnRows: forecast as the bot would"]
   rx --> ri["rawInputs, fitInputScaler, scaleInputs"]
@@ -521,7 +601,14 @@ flowchart TD
   sco -- "passes, with --apply" --> upn["PUT /api/forecast/neural then neuralFor, correctForecast"]
 ```
 
+</details>
+
 ### Diagram 6: control panel, settings and the daily file
+
+[![Diagram 6: control panel, settings and the daily file](docs/diagrams/diagram-6-panel-and-daily-file.png)](docs/diagrams/diagram-6-panel-and-daily-file.svg)
+
+<details>
+<summary>Mermaid code for Diagram 6 (<a href="docs/diagrams/diagram-6-panel-and-daily-file.svg">sharp SVG</a>, <a href="docs/diagrams/diagram-6-panel-and-daily-file.mmd">source file</a>)</summary>
 
 ```mermaid
 flowchart LR
@@ -537,6 +624,8 @@ flowchart LR
   rep["Engine.dailyReportIfDue"] --> csv["ForecastService.dailyCsv:<br/>db.scored, csvRow, csvField"]
   csv --> doc["report line + CSV file reply"]
 ```
+
+</details>
 
 ### Where each function lives
 
